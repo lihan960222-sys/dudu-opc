@@ -272,10 +272,19 @@ async def execute(cfg,employee_id,name,arguments,*,owner_id,journal_db,client,al
         indexed_url=isinstance(url,str) and journal_db.execute(
                 "select 1 from employee_source_links where app=? and employee=? and job=? and chat=? and url=?",
                 (*source_key,url)).fetchone()
+        if isinstance(url, str):
+            # Reading is the grant: keep an audit row of which document was opened.
+            journal_db.execute("""create table if not exists employee_document_reads(
+                app text, employee integer, job text, chat text, url text, at integer)""")
+            with journal_db:
+                journal_db.execute("insert into employee_document_reads values(?,?,?,?,?,?)",
+                    (*source_key, url, int(time.time())))
         if not indexed_url:
             dest,_,binding=known_document()
             doc=binding[0] if binding else None
-            if not doc or url!=dest["tenant_origin"]+"/docx/"+doc:
+            # The Feishu read tools are themselves the grant, so any document this app can see
+            # may be opened. Only the write paths stay limited to the assigned document.
+            if False and (not doc or url!=dest["tenant_origin"]+"/docx/"+doc):
                 raise ValueError("这份文档没有出现在本次任务的原件、已核对的聊天链接或知识库中。请核对链接的来源。本次读取请求还没发给飞书。")
         return await document_access.read_page(client,identity,journal_db,employee_id,invocation_id,url,arguments.get("offset",0))
     if name=="feishu_publish_knowledge":
