@@ -722,7 +722,9 @@ class Jobs:
             try:
                 job = await self.enqueue(run, {**shared, 'agent_id': target}, reply='resume')
                 accepted.append(job)
-                receipts.append({'agent_id': target, 'job_id': job.id, **({'task_id':job.task_id} if job.task_id else {}), 'status': 'assigned' if job.status in LIVE else job.status})
+                receipts.append({'agent_id': target, 'job_id': job.id, **({'task_id':job.task_id} if job.task_id else {}),
+                                 'status': 'assigned' if job.status in LIVE else job.status,
+                                 'approval_mode':job.approval_mode})
             except service.TeamError as exc:
                 requested=required_tool({"action":args.get("feishu_delivery")})
                 if (requested and exc.code not in ("revision_stopped", "progress_stopped", "progress_review_required",

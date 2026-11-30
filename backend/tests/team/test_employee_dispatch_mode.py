@@ -59,8 +59,15 @@ async def test_steward_cannot_downgrade_employee_mode_with_dispatch_metadata(
         ctx=SimpleNamespace(approval_mode="ask",team=SimpleNamespace(team_id=lead.team_id,origin="person")))
     args={"agent_id":staff.id,"brief":"Inspect fixture","done_when":"Report result","project":"Fixture",
           "read_only":read_only,"completion_check":{"kind":check}}
-    job=await Jobs(rt).enqueue(run,args,reply="resume")
-    assert job.task_id and job.approval_mode == "accept_edits"
+    jobs = Jobs(rt)
+    monkeypatch.setattr(jobs, "kick", lambda:None)
+    receipt = await jobs.delegate(run, {**{key:value for key,value in args.items() if key!="agent_id"},
+                                       "agent_ids":[staff.id]})
+    from app.db.models import AgentJob
+    async with sessions() as db:
+        job = await db.get(AgentJob, receipt["receipts"][0]["job_id"])
+        assert job.task_id and job.approval_mode == "accept_edits"
+        assert receipt["receipts"][0]["approval_mode"] == job.approval_mode
 
 
 @pytest.mark.asyncio
