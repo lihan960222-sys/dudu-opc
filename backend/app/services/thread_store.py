@@ -40,7 +40,7 @@ from app.db.transactions import begin_write
 
 TITLE_MAX_CHARS = 60
 # A tool result longer than this is cut, and the event says so.
-TOOL_OUTPUT_CAP = 100_000
+TOOL_OUTPUT_CAP = 16_000
 # Statuses a run may finish a turn with. `interrupted` is only ever set by the
 # sweep, never by the run itself.
 FINISH_STATUSES = ("succeeded", "failed", "cancelled")

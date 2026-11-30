@@ -698,11 +698,7 @@ class _CodexTurn:
         self.project = getattr(self.ctx, "project_runtime", None)
         self.scheduled_knowledge = getattr(self.ctx, "scheduled_knowledge", False)
         team = getattr(self.ctx, "team", None)
-        self.native_lead = bool(_project_tools_allowed() and getattr(self.ctx, "native_lead", False) and team and team.is_lead
-                                and team.strict_hierarchy and team.origin == "person" and not self.project
-                                and self.ctx.approval_mode in ("accept_edits", "full_access")
-                                and not self.feature and self.ctx.computer is None)
-        self.coordinator = not self.native_lead and bool(team and team.is_lead and team.strict_hierarchy and not self.project)
+        self.coordinator = bool(team and team.is_lead and team.strict_hierarchy and not self.project)
         self.handoff_enabled = (bool(self.feature) and not getattr(self.ctx, "consult_only", False)) or bool(
             team and team.is_lead and team.strict_hierarchy)
         self.native_history = {}
@@ -710,7 +706,7 @@ class _CodexTurn:
         self.disabled_project_skills = set()
         self.computer = self.ctx.computer
         # A computer is the agent's sandbox: its turns always have tools, and they are the computer's.
-        self.tools = self.native_lead or not self.coordinator and (bool(app_settings.get("LOCAL_TOOLS_ENABLED")) or self.computer is not None)
+        self.tools = not self.coordinator and (bool(app_settings.get("LOCAL_TOOLS_ENABLED")) or self.computer is not None)
         self.mode = self.ctx.approval_mode or "ask"
         if self.project:
             # The active native filesystem profile enforces read-only projects.
@@ -726,8 +722,7 @@ class _CodexTurn:
             # app's approval gate would find no record and refuse them (not_approved). Attached tools
             # keep reaching their own gates, as in the Claude adapter.
             self.mode = "ask"
-        self.policy = (CodexPolicy('on-request', 'danger-full-access', 'dangerFullAccess', 'auto_review')
-                       if self.native_lead else codex_policy(self.mode, self.tools, self.computer is not None))
+        self.policy = codex_policy(self.mode, self.tools, self.computer is not None)
         if has_gated_mcp and (not self.tools or self.mode == 'plan'):
             # Codex 0.164 refuses MCP elicitation with approvalPolicy=never. The
             # app still gates every attached MCP call; native tools stay read-only/denied.
@@ -757,9 +752,6 @@ class _CodexTurn:
         try:
             if not self.project:
                 launch_env = None if self.deepseek_key else _codex_turn_env()
-                if self.native_lead:
-                    from app.services.employee_runtime import native_host_environment
-                    launch_env = {**native_host_environment(), **(launch_env or {})}
                 if self.deepseek_key or self.feature or getattr(getattr(self.ctx, "team", None), "strict_hierarchy", False):
                     launch_env = _steward_env(bool(self.deepseek_key), launch_env)
         except ValueError as exc:
@@ -774,9 +766,6 @@ class _CodexTurn:
                         for row in agent_skills.project_skill_catalog(self.workspace, self.project.employee_id)
                         if not row["enabled"]}
                     args.extend(_private_skill_options(self.project, self.disabled_project_skills))
-            elif self.native_lead:
-                args.extend(["-c", 'shell_environment_policy.inherit="all"', "-c", "analytics.enabled=false",
-                             "-c", "check_for_update_on_startup=false"])
             elif self.deepseek_key:
                 args.extend(["-c", "analytics.enabled=false", "-c", "check_for_update_on_startup=false"])
             self.rpc = await StdioRpc.spawn(
@@ -791,7 +780,7 @@ class _CodexTurn:
                     self.ctx.team_launch, self.ctx.memory_launch, self.ctx.composio_launch, self.ctx.community_launch,
                 )),
                 sandbox_readonly=[Path(image["path"]) for image in (self.ctx.images or [])],
-                employee_project=bool(self.project or self.native_lead),
+                employee_project=bool(self.project),
             )
         except turn_sandbox.SandboxUnavailable as exc:
             return TurnOutcome("failed", error=str(exc), error_code="sandbox_unavailable")
@@ -1041,8 +1030,6 @@ class _CodexTurn:
             # Native subagents create separate Codex threads. Delegation here
             # belongs to the service team bridge and its employee task records.
             common.setdefault("config", {}).update({"features.multi_agent": False, "features.multi_agent_v2": False})
-        if self.native_lead:
-            common.setdefault("config", {}).setdefault("features", {}).update(shell_tool=True, unified_exec=True)
         if self.coordinator:
             common.setdefault("config", {}).setdefault("features", {}).update(shell_tool=False, unified_exec=False)
             common["environments"] = []
@@ -1211,20 +1198,10 @@ class _CodexTurn:
                 key: {"kind": "untrusted", "name": key, "value": value}
                 for key, value in native_prompt.background.items()
             }
-        if self.service_history and self.ctx.resume:
-            prior = [item for item in await self.ctx.history() if item.get("turn_id") != self.ctx.turn_id]
-            if prior:
-                turn_params.setdefault("additionalContext", {})["prior_conversation"] = {
-                    "kind": "untrusted", "name": "prior_conversation",
-                    "value": json.dumps(prior, ensure_ascii=False, default=str),
-                }
         if self.ctx.model:
             turn_params["model"] = self.ctx.model
         if self.ctx.effort:
             turn_params["effort"] = self.ctx.effort
-        if self.native_lead:
-            turn_params["environments"] = [{"environmentId": "local", "cwd": str(self.workspace),
-                                             "runtimeWorkspaceRoots": [str(self.workspace)]}]
         if self.coordinator or self.computer is not None or (self.feature and (not self.project or not self.tools)):
             turn_params["environments"] = []
         try:

@@ -353,7 +353,8 @@ def test_native_tier_keeps_the_owner_environment_without_any_profile(tmp_path, m
     assert env["APPDATA"] == source["APPDATA"]
     assert env["USERPROFILE"] == source["USERPROFILE"]
     assert env["TEMP"] == source["TEMP"]
-    assert env["PATH"] == source["PATH"]
+    assert env["PATH"].endswith(source["PATH"])
+    assert Path(env["PATH"].split(os.pathsep)[0]).is_dir()
     assert env["HTTP_PROXY"] == "http://127.0.0.1:7897"
     assert "DEEPSEEK_API_KEY" not in env and "SUPARAGENT_EMPLOYEE_RUNTIME_ROOT" not in env
     assert Path(env["CODEX_HOME"]) == native.profile == Path(env["CODEX_SQLITE_HOME"])

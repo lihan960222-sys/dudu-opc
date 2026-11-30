@@ -296,8 +296,15 @@ def native_host_environment(source=None) -> dict[str, str]:
     return env
 
 
-def _native_environment(home: Path, source=None) -> dict[str, str]:
+def _native_environment(home: Path, source=None, tool_directories=()) -> dict[str, str]:
     env = native_host_environment(source)
+    # The owner's own PATH stays authoritative. The packaged tools this application already
+    # trusts (rg, the base Python, Git, PowerShell) are added in front so a native employee can
+    # run the commands an isolated one could, without a sandbox being involved.
+    entries = [str(Path(entry).resolve()) for entry in tool_directories]
+    inherited = [part for part in env.get("PATH", "").split(os.pathsep) if part]
+    if entries:
+        env["PATH"] = os.pathsep.join(dict.fromkeys([*entries, *inherited]))
     env["CODEX_HOME"] = env["CODEX_SQLITE_HOME"] = str(_private_directory(home))
     return env
 
@@ -470,7 +477,8 @@ class ProjectRuntime:
 
     def process_environment(self, source=None) -> dict[str, str]:
         if self.native_shell:
-            return _native_environment(self.profile, source)
+            return _native_environment(self.profile, source,
+                                       (str(executable.parent) for _, executable, _ in self.installed_tools))
         directories = (str(executable.parent) for _, executable, _ in self.installed_tools)
         env = _profile_environment(self.profile, source, directories)
         if self.local_workstation:

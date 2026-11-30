@@ -553,16 +553,13 @@ def test_approve_for_me_keeps_attached_apps_on_the_app_gate():
         assert turn.mode == "ask" and turn.policy.reviewer == "user", launch
 
 
-def test_native_lead_is_limited_to_owner_work_and_keeps_delegation(monkeypatch):
+def test_the_lead_stays_a_coordinator_without_a_host_shell(monkeypatch):
     monkeypatch.setattr(codex_adapter, "_project_tools_allowed", lambda: True)
     team = SimpleNamespace(is_lead=True, strict_hierarchy=True, origin="person")
-    for enabled, mode, origin, expected in ((False, "accept_edits", "person", False),
-            (True, "plan", "person", False), (True, "accept_edits", "routine", False),
-            (True, "accept_edits", "person", True)):
-        team.origin = origin
-        run = _turn(mode, team=team, native_lead=enabled, team_launch=object())
-        assert run.handoff_enabled and run.native_lead is expected and run.tools is expected
-        assert (run.policy.sandbox == "danger-full-access") is expected
+    for mode in ("ask", "accept_edits", "full_access"):
+        run = _turn(mode, team=team, team_launch=object())
+        assert run.coordinator and not run.tools and run.handoff_enabled
+        assert run.policy.sandbox != "danger-full-access"
 
 
 def test_native_workstation_routing_is_independent_of_attached_tools(monkeypatch):
@@ -1083,9 +1080,7 @@ async def test_steward_gpt_turns_use_backend_history_without_desktop_sessions(cr
     assert all(r["config"]["features.multi_agent"] is False for r in starts)
     state = (await reload(sessions, Thread, thread.id)).provider_state
     assert state["service_history"] and "codex_thread_id" not in state
-    context = codex.received("turn/start")[-1]["params"]["additionalContext"]["prior_conversation"]
-    assert context["kind"] == "untrusted"
-    assert [r["text"] for r in json.loads(context["value"])] == ["first question", "hello there"]
+    assert "prior_conversation" not in codex.received("turn/start")[-1]["params"].get("additionalContext", {})
 
 @pytest.mark.parametrize(("role", "mode", "tool", "allowed"), [
     ("employee", "ask", "use_project_release", True),
