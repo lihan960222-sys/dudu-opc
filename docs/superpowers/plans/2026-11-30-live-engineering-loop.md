@@ -10,6 +10,18 @@
 
 **Spec:** `docs/superpowers/specs/2026-11-30-live-engineering-loop-design.md`。用户已于本轮确认“按方案实施”，并要求补充老板使用体验方面的考虑。
 
+## 当前状态（2026-11-30 23:52）
+
+工程循环仍在进行，尚未达到停止条件。下方按时间保留的记录包含旧状态，以本节及末尾的新记录为准。
+
+- 产品修复、测试夹具与独立提交已完成至 `89dcd77`；远端修复分支此前为 `4a893b1`，后续提交准备推送。草稿 PR #2 未合并。
+- 实机为 `2a90004`，健康正常；最新只读检查无活动工单或运行回合。尚未部署负向工单引用修复 `1ed6748`。
+- CI run `46452074745`（头 `4a893b1`）：SQLite 全量 5722 passed、65 skipped、6 warnings、16 subtests passed。PostgreSQL 全量 5640 passed、3 failed、144 skipped、6 warnings、16 subtests passed。
+- PostgreSQL 三项失败均来自本轮新增的 SQLite 第二写入者测试：错误打开了 SQLite 文件而主会话实际在 PostgreSQL。`89dcd77` 仅将这三个并发子场景限定到 SQLite；普通派工、基线和回执路径继续验证两种数据库。对应 SQLite 两模块 8 passed，新的 PostgreSQL CI 尚待执行。
+- 安装版 Codex 的组合回归为 722 passed、1 failed、2 skipped。唯一失败发生在员工原生进程启动，原异常先前未保留，原因仍未知；单独重跑通过，含前序飞书模块的 224 项也通过。`66be1fe` 增加有界的测试诊断，不改解析路径、权限或重试；独立复核 1 passed。
+- 实机已有 C01、C03、C05、C06、C07、C08 证据；C02、C04 的故障及修复见下方。C09 及后续尚未发送；当前截图为 Windows 登录画面，已请用户解锁。
+- 待完成：新 CI、第二次独立审阅、未覆盖的实机场景及核心连续两轮、最终版本空闲重启与回归。Windows 历史全量失败仍单列，不能用 Linux CI 代替 Windows 全量通过声明。
+
 ## Global Constraints
 
 - 基准提交 `f5db32c6ef36782815868c6045905e4674ab7e33`，以当前运行版本为基础。
