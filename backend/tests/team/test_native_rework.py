@@ -56,6 +56,8 @@ async def test_local_rework_with_feishu_capabilities_preserves_prior_job(session
 
 @pytest.mark.parametrize("competing_write", [False, True])
 async def test_employee_starts_with_saved_dispatch_and_pre_write_file_baseline(sessions, owner, tmp_path, monkeypatch, competing_write):
+    if competing_write and sessions.kw["bind"].dialect.name != "sqlite":
+        pytest.skip("The competing sqlite3 writer exercises SQLite snapshot locking only")
     from app.services.assignment_dispatch import content, render
     from app.feishu.dispatch_receipt import describe
     monkeypatch.setattr(settings, "STEWARD_STRICT_OWNER", owner)

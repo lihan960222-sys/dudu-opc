@@ -19,6 +19,8 @@ from tests.services.thread_harness import owner, sessions  # noqa: F401
 @pytest.mark.parametrize("competing_write", [False, True])
 async def test_receipt_shows_owner_words_and_actual_employee_brief_once(
         sessions, owner, tmp_path, monkeypatch, root_status, competing_write):
+    if competing_write and sessions.kw["bind"].dialect.name != "sqlite":
+        pytest.skip("The competing sqlite3 writer exercises SQLite snapshot locking only")
     original = "让 Jensen 检查测试文件，告诉我结果。"
     brief = "大嘴补充：先核对文件是否完整，具体方法由你选择。"
     async with sessions() as db:
