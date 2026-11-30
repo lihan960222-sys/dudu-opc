@@ -646,6 +646,8 @@ class Worker:
                     reason += f' HTTP {exc.response.status_code}'
                     if type(getattr(exc, 'feishu_code', None)) is int:
                         reason += f' Feishu {exc.feishu_code}'
+                        if getattr(exc, 'feishu_scopes', ()):
+                            reason += ' scopes=' + ','.join(exc.feishu_scopes)
                 if latest['state'] in ('running','submitting','direct_submitting'):
                     # Neither phase may ever fall back to creating another dispatch.
                     with self.db:
@@ -664,6 +666,11 @@ class Worker:
                     continue
                 state = 'verify' if latest['state']=='verify' else 'held'
                 feedback=f'老板，我还没核实这一步的结果（{reason}）。您的原消息已保存。'
+                if getattr(exc, 'feishu_code', None) == 99991672:
+                    scopes = '、'.join(getattr(exc, 'feishu_scopes', ()))
+                    detail = f'需要在大嘴应用中开通以下任一项并发布生效：{scopes}。' if scopes else ''
+                    feedback = ('老板，飞书没有允许大嘴下载这条消息的附件，原因是应用缺少读取权限。'
+                                + detail + '原消息和附件引用已保存，员工尚未开始执行。')
                 if isinstance(exc,httpx.HTTPStatusError) and exc.request.url.path.endswith('/attachments'):
                     try:
                         code=exc.response.json().get('detail',{}).get('error_code')

@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 import time
 from pathlib import Path
 from urllib.parse import quote
@@ -100,9 +101,17 @@ class Publisher:
                     # only its numeric code; the message can contain private data.
                     try:
                         response.read()
-                        code = response.json().get('code')
+                        payload = response.json()
+                        code = payload.get('code')
                         if type(code) is int:
                             exc.feishu_code = code
+                        if code == 99991672:
+                            violations = (payload.get('error') or {}).get('permission_violations') or []
+                            if isinstance(violations, list):
+                                exc.feishu_scopes = tuple(dict.fromkeys(item['subject'] for item in violations[:32]
+                                    if isinstance(item, dict) and item.get('type') == 'action_scope_required'
+                                    and isinstance(item.get('subject'), str)
+                                    and re.fullmatch(r'[a-z][a-z0-9_.-]*(?::[a-z0-9_.-]+){1,8}', item['subject'])))
                     except (ValueError, AttributeError, httpx.HTTPError):
                         pass
                     raise
