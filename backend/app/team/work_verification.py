@@ -256,8 +256,10 @@ async def assess(db,job,turn,check):
             verified.append({**cmd,**({"matched":expected["contains"]} if expected.get("contains") else {})})
         if check.get("files"):
             files=await assess(db,job,turn,{"kind":"files","files":check["files"]})
-            if files["state"]!="files_verified":
+            if files["state"] not in ("files_verified", "files_observed"):
                 return files
+            # Existing bytes can pass a command check without becoming a new delivery.
+            # Keep each readback's change classification alongside the command proof.
             verified.extend(files["evidence"])
         return {"state":"commands_verified","evidence":verified}
     baseline = await db.scalar(select(AgentJobEvent.detail).where(

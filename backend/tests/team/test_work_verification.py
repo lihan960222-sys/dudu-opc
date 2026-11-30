@@ -158,6 +158,59 @@ async def test_native_existing_file_is_observed_without_claiming_a_new_delivery(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("before", "after", "status", "exit_code", "output", "has_receipt", "state", "change"),
+    [
+        (b"correct", b"correct", "completed", 0, "CHECK_OK", True, "commands_verified", "unchanged"),
+        (b"old", b"correct", "completed", 0, "CHECK_OK", True, "commands_verified", "changed"),
+        (None, b"correct", "completed", 0, "CHECK_OK", True, "commands_verified", "new"),
+        (b"correct", b"correct", "failed", 1, "CHECK_OK", True, "blocked", None),
+        (b"correct", b"correct", "failed", 0, "CHECK_OK", True, "blocked", None),
+        (b"correct", b"correct", "completed", 0, "different output", True, "missing", None),
+        (b"correct", b"correct", "completed", 0, "CHECK_OK", False, "missing", None),
+        (b"correct", None, "completed", 0, "CHECK_OK", True, "missing", None),
+    ],
+    ids=["unchanged", "changed", "new", "exit-failed", "status-failed", "output-mismatch",
+         "no-command-receipt", "missing-file"],
+)
+async def test_command_and_file_checks_keep_both_kinds_of_evidence(
+    tmp_path, before, after, status, exit_code, output, has_receipt, state, change
+):
+    artifact = tmp_path / "result.txt"
+    if after is not None:
+        artifact.write_bytes(after)
+    job = NS(id=10, assignee_thread_id=1, assignee_agent_id=8, owner_id="owner", task_id=2)
+    turn = NS(id=9, result="Checked the artifact")
+    db = AsyncMock()
+    async def get(model, key):
+        return (NS(workspace_path=str(tmp_path), agent_id=8) if model == Thread else
+                NS(role_path=str(tmp_path), owner_id="owner", id=8))
+    db.get.side_effect = get
+    db.scalar.return_value = {"files":[{"scope":"role", "path":"result.txt", "exists":before is not None,
+                                      "sha256":hashlib.sha256(before).hexdigest() if before is not None else None}]}
+    receipt = verify.command_receipt({"id":"acceptance-check", "type":"commandExecution",
+        "command":"python verify.py", "cwd":str(tmp_path), "exitCode":exit_code, "status":status}, tmp_path)
+    db.scalars.return_value = [{"command_receipt":receipt, "output":output}] if has_receipt else []
+    check = verify.contract({"kind":"commands", "commands":[{"command":"python verify.py", "contains":"CHECK_OK"}],
+                             "files":[{"scope":"role", "path":"result.txt"}]})
+
+    result = await verify.assess(db, job, turn, check)
+
+    assert result["state"] == state
+    if state == "commands_verified":
+        assert len(result["evidence"]) == 2
+        command, file = result["evidence"]
+        assert command["call_id"] == "acceptance-check"
+        assert command["matched"] == "CHECK_OK"
+        assert file["operation"] == "host_readback"
+        assert file["change"] == change
+        assert file["sha256"] == hashlib.sha256(b"correct").hexdigest()
+        assert file["preview"] == "correct"
+    elif state == "blocked":
+        assert result["evidence"][0]["call_id"] == "acceptance-check"
+
+
+@pytest.mark.asyncio
 async def test_native_task_file_does_not_match_another_file_in_role_root(tmp_path):
     (tmp_path / "result.txt").write_bytes(b"wrong location")
     job = NS(id=10, assignee_thread_id=1, assignee_agent_id=8, owner_id="owner", task_id=2)
