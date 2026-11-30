@@ -1,10 +1,172 @@
 from uuid import uuid4
+from types import SimpleNamespace
+import hashlib
+
+import pytest
 from sqlalchemy import select
 
 from app.db.models import Thread
 from app.services import agent_store, feature_tasks
 from app.team import service
 from tests.services.thread_harness import owner, sessions  # noqa: F401
+from tests.team.test_negative_task_references import existing_assignment  # noqa: F401
+
+
+@pytest.mark.parametrize("pin,activity,private", [
+    ({}, None, False), ({}, "feishu_tool_started", True), ({}, "feishu_delivered", True),
+    ({"contact":"private"}, None, True), ({"document_urls":["https://example.test/private"]}, None, True),
+    ({"action":"read_document"}, None, True), ({"unknown_private_field":"private"}, None, True),
+])
+async def test_workspace_capabilities_only_hide_cards_with_private_material(existing_assignment, owner, pin, activity, private):
+    import json
+    from app.db.models import AgentJob, AgentJobEvent, FeatureScope
+    from app.services.assignment_context import steward_context
+    db, chat, original, employee, task = existing_assignment
+    job = await db.scalar(select(AgentJob).where(AgentJob.task_id == task))
+    stamp = {"action":"workspace", "owner_turn_id":original.id, "employee":employee.id,
+             "app":"fixture", "event":"workspace", "original":"会议记录", "contact":None, "document_urls":[]}
+    db.add(AgentJobEvent(job_id=job.id, kind="feishu_assignment", detail={**stamp, **pin}))
+    if activity:
+        db.add(AgentJobEvent(job_id=job.id, kind=activity, detail={"tool":"feishu_read_document"}))
+    (await db.get(FeatureScope, task)).assignment_epoch = 2
+    await db.commit()
+    assert await feature_tasks.private_handoff(db, task) == private
+    from app.services import thread_store
+    turn = await thread_store.start_turn(db, chat.id, f"查看工单 #{task}", origin="person")
+    listing = json.loads(await steward_context(db, owner, turn))
+    assert ("topic" in listing["tasks"][0]) == (not private)
+
+
+async def test_malformed_feishu_capabilities_stay_private(existing_assignment, owner):
+    from sqlalchemy import JSON
+    from app.db.models import AgentJob, AgentJobEvent, FeatureScope
+    db, _, original, employee, task = existing_assignment
+    job = await db.scalar(select(AgentJob).where(AgentJob.task_id == task))
+    (await db.get(FeatureScope, task)).assignment_epoch = 2
+    stamp = {"action":"workspace", "owner_turn_id":original.id, "employee":employee.id, "app":"fixture",
+             "event":"workspace", "original":"会议记录", "contact":None, "document_urls":[]}
+    record = AgentJobEvent(job_id=job.id, kind="feishu_assignment", detail=stamp)
+    db.add(record)
+    await db.flush()
+    assert not await feature_tasks.private_handoff(db, task)
+    malformed = [[], ["workspace"], "legacy", False, 2, JSON.NULL]
+    for key, values in {
+        "employee":[False, "2", 2.5, {}, 0], "owner_turn_id":[True, "1", 2.5, []],
+        "document_urls":["[]", {}, None], "app":[1, True, {}], "event":[1, []], "original":[False, {}],
+    }.items():
+        malformed.extend({**stamp, key:value} for value in values)
+    malformed.extend({key:value for key,value in stamp.items() if key != missing} for missing in stamp)
+    public = []
+    for value in malformed:
+        record.detail = value
+        await db.flush()
+        if not await feature_tasks.private_handoff(db, task):
+            public.append(value)
+    assert not public
+
+
+async def test_file_location_does_not_follow_the_newer_sibling_with_the_same_filename(existing_assignment, owner):
+    from app.db.models import AgentJob, AgentJobEvent
+    from app.services.assignment_context import steward_output_check
+    db, chat, original, employee, selected_task = existing_assignment
+    first = await db.scalar(select(AgentJob).where(AgentJob.task_id == selected_task))
+    sibling = await feature_tasks.route(db, owner_id=owner, agent_id=employee.id, project="P",
+        event_key="sibling", title="独立工单", text="继续写同名文件。", intent="independent")
+    later = AgentJob(owner_id=owner, requester_agent_id=chat.agent_id, requester_thread_id=chat.id,
+        requester_turn_id=original.id, assignee_agent_id=employee.id, task_id=sibling["task_id"], project="P",
+        origin_kind="person", kind="job", mode="work", brief="同名文件", brief_hash="sibling", status="completed")
+    db.add(later)
+    await db.flush()
+    def check(scope):
+        return {"kind":"files", "files":[{"scope":scope, "path":"result.txt"}]}
+    for job, location in ((first, "role"), (later, "task")):
+        db.add(AgentJobEvent(job_id=job.id, kind="completion_check", detail=check(location)))
+        await db.flush()
+    current = SimpleNamespace(original_text="继续交付 result.txt。", quoted_owner=None)
+    assert await steward_output_check(db, owner, current, employee.id, selected_task, check("task")) == check("role")
+    assert await steward_output_check(db, owner, current, employee.id, sibling["task_id"], check("role")) == check("task")
+
+
+@pytest.mark.parametrize("private,where,expected", [
+    (False, "在他自己的工作目录下写", "role"),
+    (False, "继续交付", "role"),
+    (True, "继续交付", "role"),
+    (True, "改为写入任务目录下的", "task"),
+])
+async def test_reassigned_file_keeps_its_contract_at_the_new_employees_root(sessions, owner, tmp_path, monkeypatch,
+                                                                            private, where, expected):
+    from app.core.config import settings
+    from app.db.models import AgentJob, AgentJobEvent
+    from app.feishu.dispatch_receipt import describe
+    from app.services import assignment_dispatch, thread_store
+    from app.services.codex_adapter import CodexAdapter
+    from app.services.thread_hub import ThreadHub
+    from app.team import feishu_assignment, work_verification
+    from app.team.jobs import Jobs
+
+    monkeypatch.setattr(settings, "STEWARD_STRICT_OWNER", owner)
+    async with sessions() as db:
+        lead = await agent_store.create_agent(db, owner_id=owner, name="大嘴", make_lead=True)
+        staff = []
+        for name in ("Jensen", "焊sir"):
+            employee = await agent_store.create_agent(db, owner_id=owner, name=name, provider="codex")
+            await service.change_member(db, owner, employee.id)
+            folder = tmp_path / name
+            folder.mkdir()
+            employee.role_path = str(folder)
+            staff.append(employee)
+        chat = await thread_store.create_thread(db, owner_id=owner, agent_id=lead.id, provider="codex")
+    jobs = Jobs(SimpleNamespace(session=sessions, owner_id=owner, hub=ThreadHub(), adapters={"codex":CodexAdapter()}))
+    async def workspace_pin(db, owner, lead, thread, turn, employee, **kwargs):
+        return {"action":"workspace", "employee":employee, "app":"fixture", "event":str(turn),
+                "owner_turn_id":turn, "original":kwargs["original"], "contact":None, "document_urls":[]}
+    monkeypatch.setattr(feishu_assignment, "resolve", workspace_pin)
+    name = "Dudu实机测试/C18-J.txt"
+    async def assign(text, employee, task=None):
+        async with sessions() as db:
+            turn = await thread_store.start_turn(db, chat.id, text, origin="person")
+        run = SimpleNamespace(agent_id=lead.id, thread_id=chat.id, turn_id=turn.id, owner_token=turn.owner_token,
+            ctx=SimpleNamespace(approval_mode="ask", team=SimpleNamespace(team_id=lead.team_id, origin="person")))
+        job = await jobs.enqueue(run, {"agent_id":employee.id, "brief":"大嘴补充：计算 12*13 并回报全文。", "project":"P",
+            **({"task_id":task} if task else {}),
+            "completion_check":{"kind":"files", "files":[{"scope":"task","path":name}]}}, reply="resume")
+        async with sessions() as db:
+            await thread_store.finish_turn(db, turn.id, turn.owner_token, status="succeeded")
+        return turn, job
+    old_turn, old = await assign(f"让 Jensen 写入自己工作目录下的 {name}。", staff[0])
+    async with sessions() as db:
+        assert (await assignment_dispatch.content(db, old)).detail["check"]["files"][0]["scope"] == "role"
+        if private:
+            db.add(AgentJobEvent(job_id=old.id, kind="feishu_tool_started", detail={"tool":"feishu_read_history"}))
+        (await db.get(AgentJob, old.id)).status = "completed"
+        await db.commit()
+    text = f"把工单 #{old.task_id} 从 Jensen 改派给焊sir。由焊sir {where} {name}，内容为 12*13 的结果和 C18-J。"
+    new_turn, new = await assign(text, staff[1], old.task_id)
+    assert (new.task_id, new.assignment_epoch, new.assignee_agent_id) == (old.task_id, 2, staff[1].id)
+    async with sessions() as db:
+        payload = (await assignment_dispatch.content(db, new)).detail
+        assert [m["turn_id"] for m in payload["messages"]] == ([new_turn.id] if private else [old_turn.id, new_turn.id])
+        assert (payload["brief"] == "大嘴补充：计算 12*13 并回报全文。") == (not private)
+        assert payload["check"] == {"kind":"files","files":[{"scope":expected,"path":name}]}
+        assert assignment_dispatch.render(payload) in (await describe(db, owner, new.root_id))[0]["text"]
+        role = tmp_path / "焊sir"
+        dest = role / name if expected == "role" else role / "任务" / str(new.task_id) / name
+        baseline = work_verification.capture_outputs(role, new.task_id, payload["check"])
+        assert baseline["files"] == [{"scope":expected,"path":name,"exists":False,"sha256":None}]
+        db.add(AgentJobEvent(job_id=new.id, kind="output_baseline", detail=baseline))
+        worker = await thread_store.create_thread(db, owner_id=owner, agent_id=staff[1].id, provider="codex",
+                                                  workspace_path=str(role))
+        job = await db.get(AgentJob, new.id)
+        job.assignee_thread_id = worker.id
+        execution = await thread_store.start_turn(db, worker.id, assignment_dispatch.render(payload), internal=True)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"156 C18-J")
+        await thread_store.finish_turn(db, execution.id, execution.owner_token, status="succeeded", result="156 C18-J")
+        await db.refresh(execution)
+        result = await work_verification.assess(db, job, execution, payload["check"])
+        assert result["state"] == "files_verified"
+        actual = result["evidence"][0]
+        assert (actual["root"], actual["scope"], actual["sha256"]) == (str(role), expected, hashlib.sha256(b"156 C18-J").hexdigest())
 
 
 async def test_reply_keeps_original_task_and_owner_words(sessions, owner, tmp_path, monkeypatch):

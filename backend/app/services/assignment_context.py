@@ -262,23 +262,8 @@ def owner_supplied_check(check, text):
                for key, value in entry.items() if key not in ("scope", "kind"))
 
 
-def requested_output_check(check, text):
-    """Keep only host checks grounded in the owner's request; employees choose their own method."""
-    if check["kind"] == "inspection":
-        # An inspection goal does not prescribe a filesystem tool. It may be
-        # verified through a program window, a browser, a terminal or other tools.
-        return {"kind": "report"}
-    if check["kind"] not in ("commands", "files"):
-        return check
-    commands = []
-    for entry in check.get("commands", []):
-        command = {key: value for key, value in entry.items() if key != "contains"}
-        if owner_supplied_check({"commands": [command]}, text):
-            if entry.get("contains") and entry["contains"] in text:
-                command["contains"] = entry["contains"]
-            commands.append(command)
-    files = [entry for entry in check.get("files", []) if entry["path"] in text
-             or entry["path"].replace("/", "\\") in text]
+def _owner_file_locations(files, text):
+    """Only return locations actually associated with a named file in this message."""
     # Shared locations apply to a connected file list, including files belonging
     # to another employee and therefore absent from this completion check.
     file_token = r'''(?:`[^`\r\n]+`|"[^"\r\n]+"|'[^'\r\n]+'|[^\s，、,；;。!?！？`"'<>|]+\.[A-Za-z0-9]{1,16})'''
@@ -303,11 +288,11 @@ def requested_output_check(check, text):
         return not re.search(r"(?:不要|别|不用|不必|无需|禁止|不)(?:再)?(?:把|将|写|存|移|放|另存|保存|复制|拷贝|在)",
                              before + relation)
 
-    located = []
+    located = {}
     for entry in files:
         path = re.escape(entry["path"]).replace("/", r"[/\\]")
         locations = [(match.end(), match["directory"]) for match in re.finditer(
-            directory + r"(?:下|里)?(?:的)?\s*(?:" + file_token + separator + r")*[`\"']?(?P<target>" + path + ")", text)
+            directory + r"(?:下|里)?(?:的)?\s*(?:(?:写入?|保存|放置)\s*)?(?:" + file_token + separator + r")*[`\"']?(?P<target>" + path + ")", text)
             if positive_location(match)]
         # A destination may follow one file or the whole coordinated list.
         locations.extend((match.end(), match["directory"]) for match in re.finditer(
@@ -315,31 +300,60 @@ def requested_output_check(check, text):
             r"(?P<relation>[\u4e00-\u9fff]{0,12}?(?:到|在|入|至))\s*" + directory, text)
             if positive_location(match))
         if locations:
-            entry = {**entry, "scope":"task" if max(locations)[1] == "任务目录" else "role"}
-        located.append(entry)
-    files = located
+            located[entry["path"]] = "task" if max(locations)[1] == "任务目录" else "role"
+    return located
+
+
+def requested_output_check(check, text, *, prior_locations=None, history=""):
+    """Ground checks in owner input; retain a matching card destination unless the owner changes it."""
+    if check["kind"] == "inspection":
+        return {"kind": "report"}
+    if check["kind"] not in ("commands", "files"):
+        return check
+    supplied = history + "\n" + text if history else text
+    commands = []
+    for entry in check.get("commands", []):
+        command = {key: value for key, value in entry.items() if key != "contains"}
+        if owner_supplied_check({"commands": [command]}, supplied):
+            if entry.get("contains") and entry["contains"] in supplied:
+                command["contains"] = entry["contains"]
+            commands.append(command)
+    files = [entry for entry in check.get("files", []) if entry["path"] in supplied
+             or entry["path"].replace("/", "\\") in supplied]
+    locations = _owner_file_locations(files, history) if history else {}
+    locations.update(prior_locations or {})
+    locations.update(_owner_file_locations(files, text))
+    files = [{**entry, "scope":locations.get(entry["path"], entry["scope"])} for entry in files]
     if commands:
         return {"kind": "commands", "commands": commands, **({"files": files} if files else {})}
     return {"kind": "files", "files": files} if files else {"kind": "report"}
 
 
-async def steward_output_check(db, owner, context, target, task_id, check):
+async def steward_output_check(db, owner, context, target, task_id, check, *, restricted=False):
     if check["kind"] not in ("commands", "files", "inspection"):
         return check
-    text = "\n".join([(context.quoted_owner or {}).get("text", ""), context.original_text])
-    current = requested_output_check(check, text)
+    text = context.original_text
+    if not restricted and context.quoted_owner:
+        text = context.quoted_owner["text"] + "\n" + text
     if not task_id:
-        return current
-    # Follow-ups can refer to evidence the owner named earlier in this assignment.
-    prior = await db.scalar(select(AgentJob).join(FeatureScope, FeatureScope.task_id == AgentJob.task_id)
-        .where(AgentJob.owner_id == owner, AgentJob.task_id == task_id, AgentJob.assignee_agent_id == target,
-               AgentJob.assignment_epoch == FeatureScope.assignment_epoch, AgentJob.kind == "job",
-               AgentJob.mode == "work").order_by(AgentJob.id.desc()).limit(1))
-    if prior:
-        messages, _ = await employee_input(db, prior)
-        text = "\n".join([*(message["text"] for message in messages), text])
         return requested_output_check(check, text)
-    return current
+    work = (AgentJob.owner_id == owner, AgentJob.task_id == task_id, AgentJob.kind == "job", AgentJob.mode == "work")
+    prior_locations = {}
+    if check.get("files"):
+        # Only use a matching relative destination. A previous employee's roots,
+        # commands, receipts and hashes do not describe the successor's environment.
+        prior_check = await db.scalar(select(AgentJobEvent.detail).join(AgentJob, AgentJob.id == AgentJobEvent.job_id)
+            .where(*work, AgentJobEvent.kind == "completion_check").order_by(AgentJob.id.desc(), AgentJobEvent.id.desc()).limit(1))
+        prior_locations = {entry["path"]:entry["scope"] for entry in (prior_check or {}).get("files", [])}
+    history = ""
+    if not restricted:
+        prior = await db.scalar(select(AgentJob).join(FeatureScope, FeatureScope.task_id == AgentJob.task_id).where(
+            *work, AgentJob.assignee_agent_id == target, AgentJob.assignment_epoch == FeatureScope.assignment_epoch
+        ).order_by(AgentJob.id.desc()).limit(1))
+        if prior:
+            messages, _ = await employee_input(db, prior)
+            history = "\n".join(m["text"] for m in messages)
+    return requested_output_check(check, text, prior_locations=prior_locations, history=history)
 
 
 async def _verified_examples(db, owner, turn, context, private):
@@ -385,8 +399,9 @@ async def steward_context(db, owner, turn):
         context = await resolve_assignment_context(db, owner, turn.id)
     except ValueError as exc:
         return str(exc)
+    from app.services.feature_tasks import private_feishu_material
     private = select(AgentJobEvent.id).join(AgentJob, AgentJobEvent.job_id == AgentJob.id).where(
-        AgentJob.owner_id == owner, AgentJob.task_id == WorkItem.id, AgentJobEvent.kind == "feishu_assignment").correlate(WorkItem).exists()
+        AgentJob.owner_id == owner, AgentJob.task_id == WorkItem.id, private_feishu_material()).correlate(WorkItem).exists()
     query = select(WorkItem.id, WorkItem.agent_id, FeatureScope.project,
                    case((private, None), else_=WorkItem.title).label("topic")).join(
         FeatureScope, FeatureScope.task_id == WorkItem.id).where(WorkItem.owner_id == owner)

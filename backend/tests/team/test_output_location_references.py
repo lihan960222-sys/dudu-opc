@@ -91,6 +91,15 @@ def test_directory_words_inside_the_target_filename_are_not_a_new_location():
         "kind":"files", "files":[{"scope":"role", "path":"任务目录说明.txt"}]}
 
 
+def test_unnamed_locations_keep_only_matching_existing_contracts():
+    files = [{"scope":"task", "path":"old.txt"}, {"scope":"task", "path":"new.txt"}]
+    text = "继续交付 old.txt，新增 new.txt。"
+    assert assignment_context._owner_file_locations(files, text) == {}
+    check = assignment_context.requested_output_check({"kind":"files","files":files}, text,
+        prior_locations={"old.txt":"role", "other.txt":"role"})
+    assert check["files"] == [{"scope":"role","path":"old.txt"}, {"scope":"task","path":"new.txt"}]
+
+
 @pytest.mark.parametrize("predicate", ["保持原位置", "使用任务目录"])
 def test_file_list_with_its_own_predicate_does_not_inherit_the_previous_clause_directory(predicate):
     check = {"kind":"files", "files":[{"scope":"task", "path":path} for path in ("a.txt", "b.txt", "c.txt")]}

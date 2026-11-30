@@ -216,9 +216,10 @@ class Jobs:
                 from app.services.assignment_context import owner_supplied_check
                 if not owner_supplied_check(check, delivery_context.original_text):
                     raise service.TeamError("private_handoff_check","请按老板本轮给出的文件或命令设置验收，前任私有材料须由接手员工自行获权查阅。")
-            elif owner_handoff:
+            if owner_handoff or restricted_handoff:
                 from app.services.assignment_context import steward_output_check
-                check = await steward_output_check(db, self.rt.owner_id, delivery_context, target, args.get("task_id"), check)
+                check = await steward_output_check(db, self.rt.owner_id, delivery_context, target,
+                                                  args.get("task_id"), check, restricted=restricted_handoff)
             if args.get("completion_check") and not scoped_command:
                 raise service.TeamError("outside_scope","交付核对仅适用于员工的项目任务。")
             if command_fields.intersection(args) and not scoped_command:
@@ -319,8 +320,9 @@ class Jobs:
                 if prior_check and prior_check.get("kind") in ("inspection","files","commands"):
                     if owner_handoff and prior_check["kind"] == "inspection":
                         prior_check = {"kind":"report"}
-                    if owner_handoff and not restricted_handoff:
-                        prior_check = await steward_output_check(db, self.rt.owner_id, delivery_context, target, earlier.task_id, prior_check)
+                    if owner_handoff or restricted_handoff:
+                        prior_check = await steward_output_check(db, self.rt.owner_id, delivery_context, target,
+                                                                earlier.task_id, prior_check, restricted=restricted_handoff)
                     if "completion_check" in args and check!=prior_check:
                         raise service.TeamError("changed_delivery","返工需沿用原任务的验收要求。")
                     check=prior_check
