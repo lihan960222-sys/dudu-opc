@@ -269,6 +269,44 @@
 #workbench .dp-history-reset .dp-error {color:var(--danger)}
 #workbench .dp-history-confirm {border:1px solid var(--line);border-radius:12px;padding:14px}
 #workbench .dp-button.danger {color:var(--danger);border-color:currentColor}
+#workbench {background:light-dark(#f6f8fc,#14171d)}
+#workbench .dp-directory {display:flex;flex-direction:column;align-items:stretch;gap:18px}
+#workbench .dp-roster {
+  display:flex;align-items:stretch;gap:8px;flex-wrap:nowrap;overflow-x:auto;
+  padding:2px 2px 8px;border:0;margin:0;
+}
+#workbench .dp-roster .dp-person {
+  flex:0 0 auto;min-width:132px;max-width:220px;padding:10px 16px;
+  border:1px solid var(--line);border-radius:14px;background:var(--paper);
+}
+#workbench .dp-roster .dp-person[aria-pressed=true] {
+  background:var(--console-selected);border-color:var(--blue);box-shadow:none;
+}
+#workbench .dp-profile {
+  max-width:none;background:var(--paper);border:1px solid var(--line);
+  border-radius:20px;padding:clamp(16px,2.5cqw,32px);
+}
+#workbench .dp-profilehead {
+  padding-bottom:18px;border-bottom:1px solid var(--line);margin:0;
+}
+#workbench .dp-profile>.dp-columns {padding-top:18px}
+@container (min-width:780px) {
+  #workbench .dp-profile {
+    display:grid;grid-template-columns:160px minmax(0,1fr);column-gap:30px;row-gap:22px;
+  }
+  #workbench .dp-profile> :not(.dp-profiletabs,.dp-columns) {grid-column:1/-1}
+  #workbench .dp-profile>.dp-profiletabs {
+    grid-column:1;align-self:start;display:grid;gap:4px;margin:0;
+    padding:6px;border:0;border-radius:14px;background:var(--well);overflow:visible;
+  }
+  #workbench .dp-profiletabs button {justify-content:flex-start;padding:10px 14px;border-radius:9px}
+  #workbench .dp-profiletabs button[aria-pressed=true] {background:var(--paper);box-shadow:0 1px 3px #0002}
+  #workbench .dp-profile>.dp-columns {grid-column:2;min-width:0;padding:0}
+}
+@container (max-width:590px) {
+  #workbench .dp-roster .dp-person {min-width:105px;padding:8px}
+  #workbench .dp-profile {padding:14px;border-radius:14px}
+}
 #workbench .dp-button {border-radius:20px;padding-inline:15px}
 #workbench .dp-profiletabs {gap:clamp(12px,2cqw,24px)}
 #workbench .dp-profiletabs button[aria-pressed=true] {color:var(--blue);font-weight:650}

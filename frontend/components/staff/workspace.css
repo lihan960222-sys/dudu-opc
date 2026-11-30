@@ -28,6 +28,11 @@
 .opc-workspace-content { min-width: 0; min-height: 0; overflow: auto; overscroll-behavior: contain; }
 .opc-workspace-content:has(> .opc-chat) { overflow: clip; }
 .opc-workspace-content > :is(.opc-chat,.opc-chat-gate) { height: 100%; }
+@media (min-width:721px) {
+  .opc-workspace {background:var(--console-rail);padding:10px 10px 10px 0}
+  .opc-workspace-nav {border:0}
+  .opc-workspace-content {background:var(--bg-raised);border:1px solid var(--line);border-radius:20px}
+}
 .opc-history-button {
   display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 4px 8px;
   border-radius: 7px; color: var(--ink-muted); font-size: 13px; white-space: nowrap;
