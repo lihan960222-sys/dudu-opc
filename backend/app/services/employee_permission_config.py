@@ -16,6 +16,10 @@ class PermissionConfigError(ValueError):
     pass
 
 
+class InlinePermissionConfigError(PermissionConfigError):
+    """Valid TOML that can only accept permission additions as CLI overrides."""
+
+
 def _plain_file(path):
     try:
         info = path.lstat()
@@ -65,15 +69,6 @@ def store_filesystems(home: Path, filesystems: dict[str, str]):
             permissions = parsed.get("permissions", {})
             if not isinstance(permissions, dict):
                 raise PermissionConfigError("员工配置的 permissions 不是权限表，未覆盖原配置。")
-            # An inline table cannot be extended in TOML. Validate that without
-            # rewriting or interpreting unrelated user configuration text.
-            probe = "__dudu_append_probe__"
-            while probe in permissions:
-                probe += "_"
-            try:
-                tomllib.loads(text + '\n[permissions.' + json.dumps(probe) + ']\n')
-            except tomllib.TOMLDecodeError as exc:
-                raise PermissionConfigError("员工配置使用了内联 permissions 表，无法追加独立权限表；原配置未改动。") from exc
             additions = []
             for name, filesystem in expected.items():
                 if name in permissions:
@@ -83,6 +78,14 @@ def store_filesystems(home: Path, filesystems: dict[str, str]):
                 else:
                     additions.append('\n[permissions.' + json.dumps(name) + ']\nfilesystem = '
                                      + filesystems[name] + '\n')
+            # Check conflicts before allowing a bounded CLI fallback for inline TOML.
+            probe = "__dudu_append_probe__"
+            while probe in permissions:
+                probe += "_"
+            try:
+                tomllib.loads(text + '\n[permissions.' + json.dumps(probe) + ']\n')
+            except tomllib.TOMLDecodeError as exc:
+                raise InlinePermissionConfigError("员工配置使用了内联 permissions 表，无法追加独立权限表；原配置未改动。") from exc
             if not additions:
                 return
             candidate = original + ''.join(additions).encode("utf-8")

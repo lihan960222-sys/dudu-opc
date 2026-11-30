@@ -513,14 +513,19 @@ class ProjectRuntime:
             # No filesystem profile is applied; the name only identifies the grant in records.
             payload = json.dumps(["native", str(self.root), self.writable, self.outbound_network])
             return "employee-native-" + hashlib.sha256(payload.encode()).hexdigest()[:24]
-        if self.local_workstation or self.pinned_files:
-            payload = json.dumps([self._filesystem(), self._filesystem(check=True), self.writable,
-                                  self.outbound_network, self.local_workstation])
-        else:
-            # Existing grants for unmodified, conventional project profiles stay valid.
-            payload = json.dumps([str(self.root), self.writable, *map(str, self.readable_roots),
-                                  *(str(path) for _, _, path in self.installed_tools),
-                                  list(map(str, self.external_reads)), self.outbound_network])
+        payload = json.dumps([self._filesystem(), self._filesystem(check=True), self.writable,
+                              self.outbound_network, self.local_workstation])
+        return "employee-" + hashlib.sha256(payload.encode()).hexdigest()[:24]
+
+    @property
+    def approval_permission_name(self) -> str:
+        # Persisted command grants predate content-addressed conventional profiles.
+        # Keep their identity separate from the exact configuration the CLI loads.
+        if self.native_shell or self.local_workstation or self.pinned_files:
+            return self.permission_name
+        payload = json.dumps([str(self.root), self.writable, *map(str, self.readable_roots),
+                              *(str(path) for _, _, path in self.installed_tools),
+                              list(map(str, self.external_reads)), self.outbound_network])
         return "employee-" + hashlib.sha256(payload.encode()).hexdigest()[:24]
 
     def has_terminal_access(self, read_folders, outbound_network: bool) -> bool:
@@ -733,11 +738,21 @@ class ProjectRuntime:
             config[f"permissions.{self.check_permission_name}.filesystem"] = self._filesystem(check=True)
             config[f"permissions.{self.check_permission_name}.network.enabled"] = "false"
         # Windows bounds argv, not the policy stored in this employee's private home.
-        from app.services.employee_permission_config import PermissionConfigError, store_filesystems
+        from app.services.employee_permission_config import InlinePermissionConfigError, PermissionConfigError, store_filesystems
         filesystems = {key[len("permissions."):-len(".filesystem")]: config.pop(key)
                        for key in list(config) if key.startswith("permissions.") and key.endswith(".filesystem")}
         try:
             store_filesystems(_private_directory(self.profile), filesystems)
+        except InlinePermissionConfigError as exc:
+            # Preserve valid inline user configuration when the original transport fits.
+            # Reserve MAX_PATH for the executable, including any quoting, plus the NUL.
+            import subprocess
+            fallback = {**config, **{f"permissions.{name}.filesystem": value for name, value in filesystems.items()}}
+            options = [part for key, value in fallback.items() for part in ("-c", f"{key}={value}")]
+            line = subprocess.list2cmdline([" " * 260, "app-server", *options])
+            if len(line.encode("utf-16-le")) // 2 + 1 > 32767:
+                raise BoundaryUnavailable("内联 permissions 配置需要的命令行超出 Windows 长度限制；请改用普通 TOML 权限表，原配置未改动。") from exc
+            return options
         except PermissionConfigError as exc:
             raise BoundaryUnavailable(str(exc)) from exc
         return [part for key, value in config.items() for part in ("-c", f"{key}={value}")]
