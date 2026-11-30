@@ -146,16 +146,18 @@ async def review(db, previous, supplied):
         if repeated_artifact or (not facts - seen_facts and not artifacts.items() - seen_artifacts):
             raise service.TeamError("progress_stopped",
                 "两轮执行没有取得新的可核实结果。请交付已有成果或说明阻塞，等待条件变化。")
-    if (not isinstance(supplied, dict) or type(supplied.get("previous_turn_id")) is not int
-            or supplied["previous_turn_id"] != turn_id or supplied.get("decision") != "continue"
-            or not all(isinstance(supplied.get(key), str) and 0 < len(supplied[key].strip()) <= 1000
-                       for key in ("evidence", "different_action", "expected_result"))):
+    # A plain "continue" is enough. Evidence, a different action and an expected result are
+    # welcome when the caller has them, but a literal quote from the previous report was a
+    # formatting test, not a check on the work, and it blocked ordinary follow-ups.
+    if not isinstance(supplied, dict) or supplied.get("decision", "continue") != "continue":
         raise service.TeamError("progress_review_required",
-            f"继续前请评估员工回合 {turn_id}，在 progress_review 中引用报告里的证据，写清与上次不同的做法和可核对的结果。没有可行的新做法就汇报现状。")
-    report = await worker_report(db, previous)
-    quote = supplied["evidence"].strip()
-    searchable = "\n".join((report, previous.outcome_detail or "", previous.question or ""))
-    if quote not in searchable and quote not in report_excerpt(searchable):
-        raise service.TeamError("progress_evidence", "请引用该员工上轮报告或核对结果中的原文。")
-    return {**{key: supplied[key].strip() for key in ("evidence", "different_action", "expected_result")},
+            "继续前请说明这次与上次有什么不同；没有新的做法就汇报现状。")
+    previous_id = supplied.get("previous_turn_id")
+    if previous_id is not None and previous_id != turn_id:
+        raise service.TeamError("progress_review_required",
+            f"这份继续说明对应的是员工回合 {previous_id}，请按当前回合 {turn_id} 重新确认。")
+    def field(name):
+        value = supplied.get(name)
+        return value.strip()[:1000] if isinstance(value, str) else ""
+    return {**{key: field(key) for key in ("evidence", "different_action", "expected_result")},
             "previous_turn_id": turn_id, "previous_job_id": previous.id}

@@ -984,6 +984,9 @@ class _CodexTurn:
                 **({"required": True, "startup_timeout_sec": 10} if self.project else {}),
                 "command": team_launch.command, "args": list(team_launch.args),
                 **self._app_mcp_config(team_launch),
+                # Team tools already pass the bridge's own policy check on every call. A second
+                # approval card per tool call only added round trips without adding a decision.
+                "default_tools_approval_mode": "approve",
             }
         if self.ctx.composio_launch is not None:
             app_launch = self.ctx.composio_launch

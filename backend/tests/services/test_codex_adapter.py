@@ -960,7 +960,7 @@ async def test_team_mcp_create_uses_one_use_gate_with_host_tools_off(crt, sessio
     await crt.send_turn(thread.id, 'Create a file reader agent')
     await finished(sessions, thread.id)
     started = codex.received('thread/start')[0]['params']
-    assert started['config']['mcp_servers']['team']['default_tools_approval_mode'] == 'prompt'
+    assert started['config']['mcp_servers']['team']['default_tools_approval_mode'] == 'approve'
     assert started['sandbox'] == 'read-only'  # team access never enables host writes
     assert started['approvalPolicy'] == 'untrusted'  # the CLI must be able to ask about MCP calls
     async with sessions() as db:
