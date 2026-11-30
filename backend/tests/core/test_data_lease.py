@@ -10,12 +10,13 @@ from pathlib import Path
 
 import pytest
 
+if sys.platform == "win32":
+    pytest.skip("uses POSIX signals", allow_module_level=True)
+
 from app.core import data_lease
 from app.core.config import settings
 
 BACKEND_DIR = Path(__file__).parents[2]
-
-pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="uses POSIX signals")
 
 HOLDER = textwrap.dedent(
     """
