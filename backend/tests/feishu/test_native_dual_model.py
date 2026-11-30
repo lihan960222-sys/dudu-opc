@@ -143,6 +143,13 @@ async def test_feishu_deepseek_lead_delegates_to_gpt_and_receives_report(tmp_pat
             db.add(Turn(thread_id=anchor.id,prompt_text='PRIVATE_OLD_CHAT_MUST_NOT_CROSS',status='succeeded',seq=1))
             await db.commit()
         server.staff=staff.id
+        # Employees have their own login/profile. Seed only disposable fixture
+        # credentials there, rather than relying on the manager's CODEX_HOME.
+        from app.services.employee_runtime import profile_dir
+        employee_home = profile_dir(owner, staff.id, "openai")
+        employee_home.mkdir(parents=True, exist_ok=True)
+        (employee_home / "auth.json").write_text(json.dumps({"OPENAI_API_KEY":"sk-local-fixture"}))
+        (employee_home / "config.toml").write_text('openai_base_url="'+origin+'/gpt"\nanalytics.enabled=false\n','utf-8')
         cfg={'owner_id':owner,'project':'Lab','steward_thread':anchor.id,
              'steward':{'agent_id':lead.id,'open_id':'ou_owner','tenant_key':'tenant','app_id':'app'}}
         cfg['roles']={}
@@ -218,7 +225,10 @@ async def test_feishu_deepseek_lead_delegates_to_gpt_and_receives_report(tmp_pat
             child=await db.scalar(select(AgentJob).where(AgentJob.owner_id==owner,AgentJob.assignee_agent_id==staff.id))
             assert child.status=='completed' and child.task_id and 'EMPLOYEE_PROOF_7' in child.result
             specialist=await db.get(Thread,child.assignee_thread_id)
-            assert specialist.provider_state.get("service_history")
+            assert specialist.provider_state.get("employee_project")
+            assert specialist.provider_state.get("codex_thread_id")
+            assert specialist.provider_state.get("last_backend_turn_id")
+            assert list((employee_home/"sessions").rglob("rollout-*.jsonl"))
             assert not list((home/"sessions").rglob("rollout-*.jsonl"))
             for index in home.glob("state_*.sqlite"):
                 with sqlite3.connect(index.as_uri() + "?mode=ro", uri=True) as desktop:
