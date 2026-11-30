@@ -76,14 +76,61 @@
 - [ ] 重启后重跑主流程；核心场景连续两轮通过，原生能力与二狗兼容检查通过。
 - [ ] 完整后端、前端及相关 Windows 检查后作一次独立整体审阅；只在设计停止条件满足时结束。
 
+## 任务 5：老板可见的派工原文与大嘴补充
+
+**新增用户要求：** 大嘴不能越权指定员工工具与环境；允许语言补充，补充与实际传达内容必须让老板看到。
+
+**Files:** `backend/app/services/assignment_context.py`、`backend/app/team/jobs.py`、`backend/app/team/prompt.py`、`backend/app/feishu/lead_chat.py`；扩展 `backend/tests/team/test_scoped_steward_dispatch.py`、`backend/tests/feishu/test_lead_chat.py`。
+
+**Interfaces:** 以记录的老板 `original_text` 与实际工单 `brief` / 员工输入为依据生成派工说明，不另让模型重述。原文与补充明确标识。飞书回执使用真实已提交的工单数据。
+
+- [ ] 审阅现有 `employee_input`、`owner_request` 与派工回执，确定补充和实际执行参数的来源。
+- [ ] 先写失败测试：派工后老板能看到实际原文和补充；长文有完整版本；多个员工的传达不混淆。
+- [ ] 先写失败测试：老板未要求只读、指定工具或收紧环境时，大嘴的自拟参数/补充不改变员工现有执行能力；老板明确要求保留。
+- [ ] 实现可核对的派工说明与必要的参数纠正，保持员工自主执行；运行相关局部及交叉回归。
+- [ ] 实机派工，逐一比较飞书展示、数据库记录与员工实际输入；独立提交并纳入任务 4 的连续两轮验收。
+
 ## 初始验证记录
 
 - 主流程精选：70 passed、7 failed，共 77 项；失败均在 `test_dispatch_recovery.py`，待任务 1 分类。
 - 新工作副本前端：502 passed、3 文件因未安装依赖无法启动。
 - 当前实机目录前端：509 passed、0 failed，证明上述 3 项为工作副本依赖问题。
 - 团队/飞书扩大回归正在运行，未完成前不作通过结论。
+- 扩大基线完成：653 passed、31 failed、2 skipped、3 warnings，耗时 402.26 秒。失败清单由 `.pytest_cache` 与本轮输出保留；其中旧审批及供应商夹具问题已经开始校正，其余待分析。
+- 任务 1 的恢复/桥接局部组：50 passed。校正旧审批消耗断言、补上测试模型的续办说明、将旧文件工具用例明确设为旧执行方式。
+- 任务 2 的三个新增用例先得到 3 failed，原因分别为续办工具 schema 过严（两项）与缺少异常日志（一项）；修正后相关组 61 passed。
+- 扩展到 `test_delegation.py` 的一组得到 82 passed、2 failed；两项在原始基线中也失败：`test_lead_clarifies_question_in_place`、`test_steward_receives_verified_document_or_actual_scope_error[blocked_after_write]`，尚未处理，不宣称团队全组通过。
+- 实机 C01：飞书消息已进入 thread 18 / turn 388，`deepseek-flash` 成功返回“老板，我在，C01收到”，网关最终回执 state=sent。测试使用当前未修改的实机版本。
+- 实机 C02：thread 18 的 turn 389 派给 Jensen，员工 turn 390 在 thread 71 用原生 PowerShell 写出 `C:/Users/lihan/Desktop/AAC_Omni/Dudu实机测试/C02.txt`，实际内容为 `C02` 与 `37+58=95`。job 164 / 工单 46 被平台误标为 `verification_blocked`；turn 391 两次返工均得到 `team_error`。
+- C02 同时暴露出两个问题：原生验收忽略 task/role 范围、统一按岗位根目录读文件；终端写文件又没有 `fileChange` 回执，读到文件仍被拒绝。首个修复补上独立的 `host_readback` 证据；独立审阅后进一步按真实范围定位，并在员工启动前记录文件基线，区分本轮新建/更新、原有未变、来源未知和文件缺失。
+- C02 返工根因通过 `test_local_rework_with_feishu_capabilities_preserves_prior_job` 复现：`previous` 原本是 AgentJob，随后被飞书资源字典覆盖，读取 `.status` 触发 AttributeError。已改用独立的 `previous_pin`。
+- 取消大嘴擅自通过 `read_only` / `inspection` 降低员工执行档位的测试：先得到 2 failed、1 passed，修正后相关组 21 passed；员工原有档案权限与老板会话的显式设置保留。
+- 派工回执新增测试先得到 2 failed，覆盖正在执行与很快完成两种情况；现与原生验收、返工等相关组合计 40 passed。
+
+## 已复现的追加迭代
+
+- [x] `f84bf4c`：分离返工的工单对象与飞书资源字典；覆盖 `tests/team/test_native_rework.py`。
+- [x] `8d205ff`：原生文件交付以主机实际读回验证，支持任意写入工具；覆盖 `tests/team/test_work_verification.py`，缺失文件仍判未交付。
+- [x] `52605c5`：大嘴的分类不改变员工执行档位；覆盖 `tests/team/test_employee_dispatch_mode.py`。
+- [x] `24f9870`：首次派工回执包含实际保存的原话、传达和交付要求，快速完成仍展示；后续返工回执与多员工长文仍需独立审阅及实测。
+- [x] 已完成 `f5db32c..24f9870` 独立审阅；审阅发现的问题已补失败测试并修正，仍须全量回归和实机验证。
+- [ ] 重新执行 C02，要求实际文件、工单状态与飞书汇报一致，不再无必要返工。
 
 ## 实施记录
 
 - Ruling: 沿用已经与实机分开的工作副本并建立修复分支，不再创建第二层 worktree。理由：用户确认的方案已明确工作目录，部署目录保持独立；若判断错误，影响是需要搬迁未部署改动，不影响实机数据。
 - Ruling: 在本会话逐项实施，结束时做独立整体审阅。理由：改动依赖同一套状态与实机证据，不拆成并行实现；风险是作者盲点，由回归与最终独立审阅补足。
+
+## 独立审阅后的修正与验证
+
+- `29351b5`：大嘴的 read/read_document 提示不再去掉员工已配置的飞书文档写入工具。桥接清单回归 7 passed，保留旧显式资源契约。
+- `428fbb6`：员工输入和老板回执共用 `dispatch_content` 记录。内容含原话历史、附件、大嘴补充、交付要求、后续补充和已有结果；原话不再经礼貌措辞改写。每个版本有独立送达去重，返工和新增员工也能展示。
+- `4ff2242`：移除“查文件就设为只读”的旧提示；一般派工、私有交接和继承旧 inspection 要求都按老板目标处理，不要求员工必须使用文件工具。
+- `d43f344`：原生文件验收按任务/岗位真实路径和启动前基线核对最终内容；既有文件仅记录为 observed，不能冒充本轮新增。老板明确的工作目录优先于大嘴猜测的 task 范围；改派可读取合法授权下的主机核验结果。
+- `fd6aaed`：可选飞书能力发现失败时记录错误，让普通聊天和原生派工继续。已验证有/无二狗、专属设置读取失败下的普通消息转交；显式飞书任务仍按实际能力执行。
+- `b445906`：续办进展判断也使用主机文件回执，防止终端写入的新结果被当作没有进展。
+- `863dea0`：安装版 Codex + 本地 DeepSeek/GPT 模型接口的集成测试 1 passed，覆盖员工独立登录、原生会话保存、派工和网关恢复后结果仅送达一次。这不等于真实模型/真实飞书已通过。
+- 扩大团队/飞书回归：693 passed、9 failed、2 skipped、3 warnings，361.44 秒。8 个失败是新增派工回执后的旧结果数量断言；1 个是测试读取后升级 SQLite 写事务的锁竞争。修正后对应派工、配置解耦、恢复、文档汇报和招人组 65 passed。
+- 最终文件、续办和委派相关组 26 passed；聊天/改派/长文附件局部组 32 passed。日志保存在系统临时目录的 `dudu-*-regression.log`。
+- 后端全量第一次在收集阶段因 Windows 缺少 SIGKILL/UnixStreamServer 中断，无全量通过结论。`8eee186` 给两个 Linux 专用测试加导入前跳过，保留 Linux CI 覆盖；Windows 全量重跑正在进行。
+- 当前只有本地修复分支提交，未推送，未部署。实机仍为 `f5db32c`。全部实机新增场景与连续两轮验收仍未完成。
