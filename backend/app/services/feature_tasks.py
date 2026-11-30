@@ -390,8 +390,19 @@ async def project_runtime_for(db, owner_id, agent, thread, approval_mode):
     selected = resolve_model_profile(agent.provider, agent.model_vendor, thread.model, agent.effort)
     team = await db.get(Team, agent.team_id) if agent.team_id else None
     directory = await team_workspaces.load(db, team)
+    readable = dict(directory.readable_by(agent.id))
+    if employee_runtime.native_allowed(owner_id) and employee_runtime.native_shell_enabled(owner_id, agent.id):
+        # A native employee runs in the owner's own environment, so every colleague's project
+        # is readable anyway. Registering those folders here is what lets it find them.
+        from sqlalchemy import select
+        from app.db.models import Agent
+        rows = await db.scalars(select(Agent).where(
+            Agent.owner_id == owner_id, Agent.id != agent.id, Agent.archived_at.is_(None),
+            Agent.role_path.is_not(None)))
+        for peer in rows:
+            readable.setdefault(peer.id, peer.role_path)
     runtime = employee_runtime.resolve_project_runtime(agent, item, approval_mode=approval_mode,
-        readable_roots=directory.readable_by(agent.id).values(), model_vendor=selected.model_vendor,
+        readable_roots=readable.values(), model_vendor=selected.model_vendor,
         assignment_epoch=scope.assignment_epoch, protected_roots=directory.protected_roots)
     await check_employee_root(db, owner_id, agent, runtime.root)
     runtime.check_previous_storage(stamp)
