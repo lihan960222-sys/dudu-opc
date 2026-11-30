@@ -60,6 +60,23 @@ export function EmployeeProjectTerminal({ employee, folderSaved, busy, onChanged
     } finally { setSaving(false); }
   }
 
+  async function changeTier(next: boolean) {
+    if (next && !window.confirm("原生运行会让这名员工以你本人的身份、在你自己的用户目录里执行命令（跳过隔离沙箱，可读写 AppData 等个人文件）。只在这台机器由你本人使用、且需要运行本机专业软件时开启。"))
+      return;
+    setSaving(true);
+    setReceipt("");
+    setError("");
+    try {
+      await request<Setting>(endpoint, {method: "PUT", body: JSON.stringify({enabled: true, native: next})});
+      load(await request<Setting>(endpoint, {cache: "no-store"}));
+      setReceipt(next ? "已切换为原生运行" : "已切换为隔离运行");
+      void onChanged?.();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "执行环境未能保存。");
+      try { load(await request<Setting>(endpoint)); } catch { setEnabled(null); }
+    } finally { setSaving(false); }
+  }
+
   return <div className="dp-field">
     <label className="dp-field">
       <span>在项目目录使用终端</span>
@@ -73,6 +90,17 @@ export function EmployeeProjectTerminal({ employee, folderSaved, busy, onChanged
     </label>
     <small>{saving ? "正在保存…" : !folderSaved ? "请先保存这名员工自己的工作目录。"
       : "切换后立即生效。开启后，管家派来的工单可以在此目录运行命令，读写范围沿用档案权限。模型登录在“基本资料”中管理。"}</small>
+    {enabled && workstation && <label className="dp-field">
+      <span>执行环境</span>
+      <select className="dp-input" value={native ? "native" : "isolated"} disabled={busy || saving}
+        onChange={event => void changeTier(event.target.value === "native")}>
+        <option value="isolated">隔离运行（沙箱内，只有项目目录可写）</option>
+        <option value="native">原生运行（等同你本人打开的终端）</option>
+      </select>
+      <small>{native
+        ? "原生运行：员工以你本人身份执行命令，能读写用户目录与 AppData，不经过容器沙箱。适合启动本机专业软件。"
+        : "隔离运行：命令在沙箱内执行，只有项目目录可写。需要启动本机专业软件时可切到原生。"}</small>
+    </label>}
     {enabled && <details>
       <summary>{workstation ? "终端联网" : "外部资料与联网范围"}</summary>
       {!workstation && <label className="dp-field"><span>可额外读取的资料或软件目录（每行一个绝对路径）</span>
