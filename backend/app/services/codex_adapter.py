@@ -937,15 +937,6 @@ class _CodexTurn:
                         "For a colleague's directory, look up its registered path in team.employee_capabilities. "
                         "When requesting approval explain in the owner's language what you want to do, "
                         "what it affects and why the task needs it.")
-                from app.services import employee_runtime as _collector_runtime
-                if (_collector_runtime.collector_enabled(self.project.owner_id, self.project.employee_id)
-                        and getattr(self.project, "native_shell", False)):
-                    inbox = _collector_runtime.collector_inbox_path(self.project.owner_id, self.project.employee_id)
-                    note += (f" This is the owner's collector employee. The owner's Feishu private messages are saved"
-                             f" as JSONL in {inbox}; never reply in Feishu. When the owner asks for a summary from this"
-                             f" workbench, read that file, merge what is new into the one Feishu document kept for this"
-                             f" employee (create it once and remember its URL next to the inbox), then clear the lines you"
-                             f" summarized so the next summary starts from what is still unread.")
                 if (getattr(self.project, "local_workstation", False) and os.name == "nt" and self.tools
                         and not getattr(self.project, "native_shell", False)):
                     note += (" Run Windows project commands and applications in the desktop environment. In PowerShell "
@@ -1039,9 +1030,6 @@ class _CodexTurn:
             # Native subagents create separate Codex threads. Delegation here
             # belongs to the service team bridge and its employee task records.
             common.setdefault("config", {}).update({"features.multi_agent": False, "features.multi_agent_v2": False})
-        if self.project and getattr(self.project, "native_shell", False):
-            # A native employee keeps Codex's own web search instead of the app's silence.
-            common.setdefault("config", {})["web_search"] = '"live"'
         if self.coordinator:
             common.setdefault("config", {}).setdefault("features", {}).update(shell_tool=False, unified_exec=False)
             common["environments"] = []

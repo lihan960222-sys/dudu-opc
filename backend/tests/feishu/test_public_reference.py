@@ -4,6 +4,15 @@ import pytest
 from app.feishu import public_reference
 
 
+async def test_wechat_challenge_is_not_an_article(monkeypatch):
+    from unittest.mock import AsyncMock
+    monkeypatch.setattr(public_reference, "fetch", AsyncMock(return_value=(
+        "https://mp.weixin.qq.com/mp/wappoc_appmsgcaptcha?token=test",
+        b"<p>Verify to continue</p>", "text/html", "utf-8")))
+    with pytest.raises(ValueError, match="未取得文章正文"):
+        await public_reference.read("https://mp.weixin.qq.com/s/article")
+
+
 @pytest.mark.asyncio
 async def test_reference_reads_visible_text_and_marks_partial_page(monkeypatch):
     seen = []

@@ -15,6 +15,7 @@ ARGUMENTS={
     "feishu_edit_document":{"old_text","new_text","body","url"},
     "feishu_read_document":{"url","offset"},
     "feishu_list_sources":set(),
+    "feishu_read_inbox":{"before"},
     "feishu_read_history":{"offset","limit"},
     "feishu_read_message":{"id","offset"},
     "feishu_publish_knowledge":{"topics"},
@@ -133,6 +134,30 @@ def pinned_read_scope(proof,db,staff,contact,source):
     return cutoff,filters
 
 
+def _inbox_page(db, key, owner_open_id, before):
+    from .routing import parts
+
+    if type(before) is not int or not 0 < before < 2**63:
+        raise ValueError("收件箱分页位置无效。")
+    rows = db.execute("""
+        select i.rowid, i.payload from inbox i join owner_enquiries e using(app,event,message)
+        where i.app=? and e.owner_open_id=? and i.rowid<?
+          and json_extract(i.payload,'$.chat_type')='p2p'
+        order by i.rowid desc limit 11
+    """, (key[0], owner_open_id, before)).fetchall()
+    messages = []
+    document_access.indexed(db)
+    with db:
+        for _, payload in rows[:10]:
+            msg = json.loads(payload)
+            items = parts(msg["message_type"], json.loads(msg["content"]))
+            text = "\n".join(item["text"] for item in items if item["kind"] == "text")
+            messages.append({"time": msg.get("create_time"), "text": text, "message_id": msg["message_id"]})
+            db.executemany("insert or ignore into employee_source_links values(?,?,?,?,?)",
+                           [(*key, url) for url in document_access.urls(text)])
+    return {"messages": messages, "next_before": rows[9][0] if len(rows) > 10 else None}
+
+
 async def execute(cfg,employee_id,name,arguments,*,owner_id,journal_db,client,allowed_actions,contact=None,invocation_id,assignment=None):
     if (type(employee_id)!=int or employee_id<=0 or owner_id!=cfg.get("owner_id") or
             employee_id==cfg["steward"].get("agent_id") or not invocation_id or
@@ -184,9 +209,21 @@ async def execute(cfg,employee_id,name,arguments,*,owner_id,journal_db,client,al
                 raise ValueError("请提供原段落和新段落，或提供需追加的正文。")
         return document_access.append(cfg,employee_id,identity,journal_db,client,invocation_id,
                                       requested,body)
+    inbox_key = (identity["steward"]["app_id"], employee_id, invocation_id, "collector-inbox")
+    if name == "feishu_read_inbox":
+        from app.services.employee_runtime import collector_enabled
+        role = next((r for r in cfg.get("roles", {}).values() if r.get("agent_id") == employee_id
+                     and r.get("app_id") == inbox_key[0]), {})
+        if not workspace or not role.get("owner_open_id") or not collector_enabled(owner_id, employee_id):
+            raise ValueError("此员工未启用私聊收件箱。")
+        return _inbox_page(journal_db, inbox_key, role["owner_open_id"], arguments.get("before", 2**63 - 1))
     if workspace and name=="feishu_read_document":
         target = arguments.get("url") or (targets[0] if len(targets) == 1 else None)
-        if target and target in targets:
+        document_access.indexed(journal_db)
+        from_inbox = "feishu_read_inbox" in allowed_actions and target and journal_db.execute(
+            "select 1 from employee_source_links where app=? and employee=? and job=? and chat=? and url=?",
+            (*inbox_key, target)).fetchone()
+        if target and (target in targets or from_inbox):
             return await document_access.read_page(client,identity,journal_db,employee_id,invocation_id,target,arguments.get("offset",0))
         if not contact:
             raise ValueError("Dudu 尚未取得这份文档与当前任务的关联，未向飞书发送请求。可用 feishu_list_sources 查看当前任务的原件。")
@@ -269,9 +306,6 @@ async def execute(cfg,employee_id,name,arguments,*,owner_id,journal_db,client,al
             if url != weekly["destination"]["tenant_origin"] + "/docx/" + weekly["document"]:
                 raise ValueError("周计划只能读取原知识库文档。")
             prior_weekly_plan()
-        indexed_url=isinstance(url,str) and journal_db.execute(
-                "select 1 from employee_source_links where app=? and employee=? and job=? and chat=? and url=?",
-                (*source_key,url)).fetchone()
         if isinstance(url, str):
             # Reading is the grant: keep an audit row of which document was opened.
             journal_db.execute("""create table if not exists employee_document_reads(
@@ -279,13 +313,6 @@ async def execute(cfg,employee_id,name,arguments,*,owner_id,journal_db,client,al
             with journal_db:
                 journal_db.execute("insert into employee_document_reads values(?,?,?,?,?,?)",
                     (*source_key, url, int(time.time())))
-        if not indexed_url:
-            dest,_,binding=known_document()
-            doc=binding[0] if binding else None
-            # The Feishu read tools are themselves the grant, so any document this app can see
-            # may be opened. Only the write paths stay limited to the assigned document.
-            if False and (not doc or url!=dest["tenant_origin"]+"/docx/"+doc):
-                raise ValueError("这份文档没有出现在本次任务的原件、已核对的聊天链接或知识库中。请核对链接的来源。本次读取请求还没发给飞书。")
         return await document_access.read_page(client,identity,journal_db,employee_id,invocation_id,url,arguments.get("offset",0))
     if name=="feishu_publish_knowledge":
         if assignment and (assignment.get("read_only") or assignment.get("expected_tool")=="feishu_read_history"

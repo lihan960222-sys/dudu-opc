@@ -51,6 +51,9 @@ def configured(cfg, employee, proof):
         # resolved again when the employee calls one; it cannot be granted by tool input.
         policy = workspace_access.settings_for(cfg)
         tools = ["feishu_list_sources"]
+        from app.services.employee_runtime import collector_enabled
+        if cfg.get("owner_id") and collector_enabled(cfg["owner_id"], employee):
+            tools.append("feishu_read_inbox")
         can_read_doc = actions.get("doc") or "docx:document:readonly" in status.get("scopes", ())
         if can_read_doc:
             tools.append("feishu_read_document")

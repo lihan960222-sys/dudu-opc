@@ -72,6 +72,8 @@ def test_search_separated_from_terminal_network():
     from app.services.feature_files import turn_config
     project = SimpleNamespace(model_vendor="openai")
     assert turn_config({}, None, True, project_runtime=project)["web_search"] == "cached"
+    project.native_shell = True
+    assert turn_config({}, None, True, project_runtime=project)["web_search"] == "live"
     assert turn_config({}, None, True, project_runtime=project, scheduled_knowledge=True)["web_search"] == "disabled"
     project.model_vendor = "deepseek"
     assert turn_config({}, None, True, project_runtime=project)["web_search"] == "disabled"

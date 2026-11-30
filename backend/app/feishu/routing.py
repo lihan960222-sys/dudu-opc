@@ -82,6 +82,9 @@ def parts(kind, content):
             for node in row:
                 result.extend(parts({'img':'image'}.get(node['tag'], node['tag']), node))
         return result
+    if kind == 'a' and content.get('href'):
+        label, url = content.get('text'), content['href']
+        return [{'kind':'text','text':f'{label} ({url})' if label and label != url else url}]
     if kind in ('text','a','at'):
         return [{'kind':'text','text':content.get('text') or content.get('user_name','')}]
     if kind in ('image','audio','file','media'):

@@ -184,16 +184,6 @@ def save_collector(owner_id: str, employee_id: int, enabled: bool) -> None:
     write_atomic(path, "true" if enabled else "false")
 
 
-def collector_inbox_path(owner_id: str, employee_id: int) -> Path:
-    """One JSONL file per collector: what the owner sent, kept until a summary reads it."""
-    if not isinstance(owner_id, str) or not owner_id or type(employee_id) is not int or employee_id < 1:
-        raise ValueError("Invalid employee identity.")
-    for flag in _collector_candidates(owner_id, employee_id):
-        if flag.exists():
-            return flag.parent.parent.parent / "collector-inbox" / f"{employee_id}.jsonl"
-    return settings.SQLITE_FILE.resolve().parent / "collector-inbox" / f"{employee_id}.jsonl"
-
-
 def native_allowed(owner_id: str) -> bool:
     """The native tier stays tied to the owner's own interactive machine."""
     return bool(owner_id) and owner_id == settings.STEWARD_STRICT_OWNER

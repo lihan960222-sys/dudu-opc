@@ -63,6 +63,9 @@ async def read(url, offset=0):
     if type(offset) != int or offset < 0:
         raise ValueError("正文起始位置无效。")
     url, raw, mime, encoding = await fetch(url)
+    parsed = urlsplit(url)
+    if parsed.hostname == "mp.weixin.qq.com" and parsed.path.rstrip("/") == "/mp/wappoc_appmsgcaptcha":
+        raise ValueError("微信返回了访问验证页，未取得文章正文。")
     if mime == "application/pdf":
         from app.services.attachments import AttachmentError, extract_document_text
         try:

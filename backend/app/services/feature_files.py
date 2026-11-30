@@ -41,8 +41,10 @@ def turn_config(current, root, writable, *, consult_only=False, peer_access=None
         native_tools = writable and not scheduled_knowledge
         scoped_requests = (native_tools and getattr(project_runtime, "local_workstation", False)
                            and project_runtime.writable and approval_mode in ("accept_edits", "full_access", "approve_for_me"))
-        cached_search = not scheduled_knowledge and getattr(project_runtime, "model_vendor", None) == "openai"
-        return {"mcp_servers": servers, "plugins": plugins, "web_search": "cached" if cached_search else "disabled",
+        search = "disabled"
+        if not scheduled_knowledge and getattr(project_runtime, "model_vendor", None) == "openai":
+            search = "live" if getattr(project_runtime, "native_shell", False) else "cached"
+        return {"mcp_servers": servers, "plugins": plugins, "web_search": search,
                 **({"project_doc_max_bytes": 0} if scheduled_knowledge else {}),
                 "features": {"shell_tool": native_tools, "unified_exec": native_tools, "view_image": native_tools,
                              "request_permissions_tool": scoped_requests,

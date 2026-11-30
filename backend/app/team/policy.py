@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 # Origins that no person is watching: they may not create agents or rooms.
 UNATTENDED = ('outside', 'webhook', 'routine', 'harness', 'restricted')
-FEISHU_READ_TOOLS = frozenset({"feishu_list_sources", "feishu_read_history",
+FEISHU_READ_TOOLS = frozenset({"feishu_list_sources", "feishu_read_inbox", "feishu_read_history",
                               "feishu_read_message", "feishu_read_document"})
 # Least to most trusted-away; a room turn takes the strictest origin it read.
 _RANK = ('person', 'restricted', 'harness', 'routine', 'webhook', 'outside')

@@ -115,3 +115,57 @@ async def test_employee_can_show_own_dispatch_conversation_in_owner_dm(sessions,
         record = await employee_updates(db, owner, worker.id, lead.id, f"派工 #{job.id}")
         assert job.brief in record and job.result in record
         assert job.result not in await employee_updates(db, owner, lead.id, lead.id, f"派工 #{job.id}")
+
+async def test_collector_owner_dm_is_silent_and_usable_only_by_its_employee_job(tmp_path, monkeypatch):
+    from app.feishu import employee_tools, owner_oauth
+    from app.services import employee_runtime
+    from unittest.mock import AsyncMock
+
+    role = {"agent_id": 4, "app_id": "employee", "owner_open_id": "owner-open"}
+    cfg = {"owner_id": "owner", "steward": {"agent_id": 1, "app_id": "lead"}, "roles": {"collector": role}}
+    identity = {"app_id": "employee", "tenant_key": "tenant", "open_id": "owner-open", "enquiry_role": "collector"}
+    source = "https://example.org/article"
+    post = {"content": [[{"tag": "a", "text": "Article", "href": source}]]}
+    event = {"header": {"app_id": "employee", "tenant_key": "tenant", "event_id": "e"},
+             "event": {"sender": {"sender_type": "user", "sender_id": {"open_id": "owner-open"}},
+                       "message": {"message_id": "m", "chat_type": "p2p", "message_type": "post",
+                                   "content": json.dumps(post)}}}
+    monkeypatch.setattr(employee_runtime, "collector_enabled", lambda owner, emp: (owner, emp) == ("owner", 4))
+    monkeypatch.setattr(employee_tools, "staff_name", AsyncMock(return_value="collector"))
+    employee = {"_employee_oauth": True, "steward": role}
+    monkeypatch.setattr(employee_tools, "employee_config", lambda *_: employee)
+    monkeypatch.setattr(owner_oauth, "employee_config", lambda *_: employee)
+    monkeypatch.setattr(owner_oauth, "status", lambda _: {"actions": {"doc": True}})
+    monkeypatch.setattr(employee_tools.workspace_access, "settings_for", lambda _: {"history_sources": {}})
+    read = AsyncMock(return_value={"text": "article", "complete": True})
+    monkeypatch.setattr(employee_tools.document_access, "read_page", read)
+    from app.team.feishu_tools_bridge import configured
+    proof, tools = configured(cfg, 4, {"action": "workspace", "read_only": True})
+    assert "feishu_read_inbox" in tools
+    with closing(journal(tmp_path / "inbox")) as db:
+        assert receive(db, identity, event)
+        assert not receive(db, identity, event)
+        worker = Worker(cfg, Publisher(cfg, db, tmp_path))
+        try:
+            await worker.process(db.execute("select * from inbox").fetchone())
+        finally:
+            worker.api.close()
+            worker.pub.http.close()
+        assert db.execute("select state from inbox").fetchone()[0] == "recorded"
+        assert not db.execute("select 1 from outbox").fetchone()
+
+        async def invoke(name, args, job="same"):
+            return await employee_tools.execute(cfg, 4, name, args, owner_id="owner", journal_db=db,
+                client=None, allowed_actions=tools, invocation_id=job, assignment=proof)
+
+        page = await invoke("feishu_read_inbox", {})
+        assert [m["text"] for m in page["messages"]] == [f"Article ({source})"]
+        assert page["next_before"] is None
+        assert (await invoke("feishu_read_document", {"url": source}))["text"] == "article"
+        with pytest.raises(ValueError):
+            await invoke("feishu_read_document", {"url": source}, job="unrelated")
+        with pytest.raises(ValueError):
+            await invoke("feishu_edit_document", {"url": source, "body": "edit"})
+        db.execute("update owner_enquiries set owner_open_id='other-owner'")
+        assert not (await invoke("feishu_read_inbox", {}))["messages"]
+        read.assert_awaited_once()
