@@ -200,9 +200,15 @@ def requested_output_check(check, text):
             commands.append(command)
     files = [entry for entry in check.get("files", []) if entry["path"] in text
              or entry["path"].replace("/", "\\") in text]
-    files = [{**entry, "scope":"role"} if re.search(
-        r"(?:工作目录|岗位目录|项目根目录)(?:下|里)?(?:的)?\s*[`\"']?" +
-        re.escape(entry["path"]).replace("/", r"[/\\]"), text) else entry for entry in files]
+    located = []
+    for entry in files:
+        locations = list(re.finditer(
+            r"(工作目录|岗位目录|项目根目录|任务目录)(?:下|里)?(?:的)?\s*[`\"']?" +
+            re.escape(entry["path"]).replace("/", r"[/\\]"), text))
+        if locations:
+            entry = {**entry, "scope":"task" if locations[-1][1] == "任务目录" else "role"}
+        located.append(entry)
+    files = located
     if commands:
         return {"kind": "commands", "commands": commands, **({"files": files} if files else {})}
     return {"kind": "files", "files": files} if files else {"kind": "report"}
@@ -211,9 +217,9 @@ def requested_output_check(check, text):
 async def steward_output_check(db, owner, context, target, task_id, check):
     if check["kind"] not in ("commands", "files", "inspection"):
         return check
-    text = "\n".join([context.original_text, (context.quoted_owner or {}).get("text", "")])
+    text = "\n".join([(context.quoted_owner or {}).get("text", ""), context.original_text])
     current = requested_output_check(check, text)
-    if current == check or not task_id:
+    if not task_id:
         return current
     # Follow-ups can refer to evidence the owner named earlier in this assignment.
     prior = await db.scalar(select(AgentJob).join(FeatureScope, FeatureScope.task_id == AgentJob.task_id)
@@ -222,7 +228,7 @@ async def steward_output_check(db, owner, context, target, task_id, check):
                AgentJob.mode == "work").order_by(AgentJob.id.desc()).limit(1))
     if prior:
         messages, _ = await employee_input(db, prior)
-        text += "\n" + "\n".join(message["text"] for message in messages)
+        text = "\n".join([*(message["text"] for message in messages), text])
         return requested_output_check(check, text)
     return current
 

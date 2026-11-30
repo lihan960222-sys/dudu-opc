@@ -70,6 +70,41 @@ def test_steward_file_scope_follows_explicit_owner_working_folder():
     assert requested_output_check(check, "写入任务目录下的 Dudu实机测试/C02.txt") == check
 
 
+@pytest.mark.parametrize("move_to_task_folder", [False, True])
+async def test_followup_preserves_owner_file_location_until_owner_changes_it(sessions, owner, tmp_path, monkeypatch, move_to_task_folder):
+    from app.db.models import AgentJobEvent
+    from app.services.codex_adapter import CodexAdapter
+    from app.services.thread_hub import ThreadHub
+    monkeypatch.setattr(settings, "STEWARD_STRICT_OWNER", owner)
+    async with sessions() as db:
+        lead = await agent_store.create_agent(db, owner_id=owner, name="Lead", make_lead=True)
+        employee = await agent_store.create_agent(db, owner_id=owner, name="Jensen", provider="codex")
+        await service.change_member(db, owner, employee.id)
+        employee.role_path = str(tmp_path)
+        chat = await thread_store.create_thread(db, owner_id=owner, agent_id=lead.id, provider="codex")
+        first = await thread_store.start_turn(db, chat.id, "写入自己工作目录下的 result.txt。", origin="person")
+    run = SimpleNamespace(agent_id=lead.id, thread_id=chat.id, turn_id=first.id, owner_token=first.owner_token,
+        ctx=SimpleNamespace(approval_mode="ask", team=SimpleNamespace(team_id=lead.team_id, origin="person")))
+    jobs = Jobs(SimpleNamespace(session=sessions, owner_id=owner, hub=ThreadHub(), adapters={"codex":CodexAdapter()}))
+    prior = await jobs.enqueue(run, {"agent_id":employee.id,"project":"P","brief":"写入 result.txt",
+        "completion_check":{"kind":"files","files":[{"scope":"role","path":"result.txt"}]}}, reply="resume")
+    async with sessions() as db:
+        (await db.get(AgentJob, prior.id)).status = "completed"
+        (await db.get(AgentJob, prior.root_id)).status = "completed"
+        await thread_store.finish_turn(db, first.id, first.owner_token, status="succeeded")
+        text = (f"请继续工单 #{prior.task_id}，这次改成任务目录下的 result.txt。" if move_to_task_folder else
+                f"请继续工单 #{prior.task_id}，保留 result.txt 的已有内容，再追加 C04。")
+        followup = await thread_store.start_turn(db, chat.id, text, origin="person")
+    run.turn_id, run.owner_token = followup.id, followup.owner_token
+    proposal = "role" if move_to_task_folder else "task"
+    current = await jobs.enqueue(run, {"agent_id":employee.id,"task_id":prior.task_id,"brief":text,
+        "completion_check":{"kind":"files","files":[{"scope":proposal,"path":"result.txt"}]}}, reply="resume")
+    async with sessions() as db:
+        check = await db.scalar(select(AgentJobEvent.detail).where(AgentJobEvent.job_id == current.id,
+                                AgentJobEvent.kind == "completion_check"))
+        assert check["files"] == [{"scope":"task" if move_to_task_folder else "role", "path":"result.txt"}]
+
+
 @pytest.mark.parametrize("optional_config_broken", [False, True])
 async def test_steward_dispatch_carries_owner_goal_without_invented_command(sessions, owner, tmp_path, monkeypatch, optional_config_broken):
     from app.db.models import AgentJobEvent
