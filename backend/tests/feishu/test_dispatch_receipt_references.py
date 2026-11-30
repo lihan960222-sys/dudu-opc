@@ -65,6 +65,139 @@ def quoted_reference(pair, remote=None, chat="owner-chat"):
         "message_id":"followup", "parent_id":remote or pair.notice["remote"], "chat_type":"p2p", "chat_id":chat})
 
 
+@pytest.fixture
+async def transfer_request(receipt_pair, tmp_path):
+    pair = receipt_pair
+    old, sibling = pair.jobs
+    pair.staff[0].name, pair.staff[1].name = "Jensen", "焊sir"
+    pair.staff[1].role_path = str(tmp_path)
+    old.status, old.outcome = "cancelled", "stopped"
+    await pair.db.commit()
+    text = (f"把 C15-J 的工单 #{old.task_id} 从 Jensen 改派给焊sir，保留同一张工单，撤回 Jensen 在这张单上的后续执行。"
+            f"由焊sir 在他自己的工作目录下写 Dudu实机测试/C15-J.txt，内容为 12*13 的结果、执行人焊sir和标记 C15-J。"
+            f"C15-H 的工单 #{sibling.task_id} 继续原来的安排，不要取消它。两张单各自给我最终结果。")
+    return pair, text
+
+
+@pytest.mark.parametrize("wording", ["full", "topic", "compact", "quoted", "quoted_wrong_then_correct", "quoted_former_employee"])
+async def test_transfer_to_owner_of_sibling_keeps_requested_card_and_receipt(transfer_request, sessions, owner, monkeypatch, wording):
+    from app.core.config import settings
+    from app.db.models import WorkItem
+    from app.services.codex_adapter import CodexAdapter
+    from app.services.thread_hub import ThreadHub
+    from app.team.jobs import Jobs
+
+    pair, text = transfer_request
+    old, sibling = pair.jobs
+    if wording == "topic":
+        text = f"工单 #{old.task_id}，改派给焊sir；工单 #{sibling.task_id} 继续原安排"
+    elif wording == "compact":
+        text = f"把#{old.task_id}交接给焊sir，#{sibling.task_id}保持不变"
+    recipient = pair.staff[1]
+    monkeypatch.setattr(settings, "STEWARD_STRICT_OWNER", owner)
+    if wording == "quoted_former_employee":
+        await service.change_member(pair.db, owner, pair.staff[0].id, remove=True)
+    quoted = wording.startswith("quoted")
+    turn = await thread_store.start_turn(pair.db, pair.chat.id, text, origin="person",
+        assignment_source=quoted_reference(pair) if quoted else None)
+    if quoted:
+        source = await assignment_context.resolve_assignment_context(pair.db, owner, turn.id)
+        assert source.reference_task_ids == (old.task_id,)
+        assert source.reference_event_key == quoted_reference(pair)["reference_event_key"]
+        assert source.reference_epochs[str(old.task_id)] == 1
+    run = SimpleNamespace(thread_id=pair.chat.id, turn_id=turn.id, agent_id=pair.chat.agent_id,
+        owner_token=turn.owner_token, ctx=SimpleNamespace(approval_mode="ask",
+            team=SimpleNamespace(team_id=recipient.team_id, origin="person")))
+    jobs = Jobs(SimpleNamespace(session=sessions, owner_id=owner, hub=ThreadHub(),
+                                adapters={recipient.provider:CodexAdapter()}))
+    args = {"agent_id":recipient.id, "brief":"完成 C15-J", "task_id":old.task_id, "assignment_intent":"continue", "project":"P"}
+    if wording == "quoted_former_employee":
+        with pytest.raises(service.TeamError) as denied:
+            await jobs.enqueue(run, {**args, "agent_id":pair.staff[0].id}, reply="resume")
+        assert denied.value.code == "unreachable_agent"
+    if wording == "quoted_wrong_then_correct":
+        with pytest.raises(service.TeamError, match=f"#{old.task_id}"):
+            await jobs.enqueue(run, {**args, "task_id":sibling.task_id}, reply="resume")
+    job = await jobs.enqueue(run, args, reply="resume")
+    assert (job.task_id, job.assignee_agent_id, job.assignment_epoch) == (old.task_id, recipient.id, 2)
+    async with sessions() as db:
+        assert (await db.get(WorkItem, old.task_id)).agent_id == recipient.id
+        assert (await db.get(AgentJob, old.id)).status == "cancelled"
+        assert (await db.get(AgentJob, sibling.id)).status == "completed"
+        assert (await db.get(FeatureScope, sibling.task_id)).assignment_epoch == 1
+        notices = await dispatch_receipt.describe(db, owner, job.root_id)
+        assert notices[0]["text"].splitlines()[0] == f"交给 焊sir · 工单 #{old.task_id}"
+
+
+@pytest.mark.parametrize("case", ["preserved_sibling", "topic_sibling", "compact_sibling", "ambiguous",
+                                  "ambiguous_without_claim", "topic_list", "another_subject"])
+async def test_transfer_cannot_guess_an_unchanged_sibling(transfer_request, owner, case):
+    pair, text = transfer_request
+    old, sibling = pair.jobs
+    if case.startswith("ambiguous"):
+        text = f"工单 #{old.task_id} 和工单 #{sibling.task_id} 中有一张要换人。请改派给焊sir。"
+    elif case == "topic_sibling":
+        text = f"工单 #{old.task_id}，改派给焊sir；工单 #{sibling.task_id} 继续原安排"
+    elif case == "compact_sibling":
+        text = f"把#{old.task_id}交接给焊sir，#{sibling.task_id}保持不变"
+    elif case == "topic_list":
+        text = f"工单 #{old.task_id}，工单 #{sibling.task_id}，改派其中一张给焊sir。由焊sir 接手。"
+    elif case == "another_subject":
+        text = f"工单 #{sibling.task_id}，另外一张未定编号的工单改派给焊sir；工单 #{old.task_id} 保持原安排。由焊sir接手。"
+    turn = await thread_store.start_turn(pair.db, pair.chat.id, text, origin="person")
+    source = await assignment_context.resolve_assignment_context(pair.db, owner, turn.id)
+    args = {} if case == "ambiguous_without_claim" else {"task_id":sibling.task_id}
+    with pytest.raises(ValueError, match="工单"):
+        await assignment_context.resolve_card(pair.db, owner, source, pair.staff[1].id, args)
+
+
+async def test_receipt_does_not_decide_an_ambiguous_transfer(transfer_request, owner):
+    pair, _ = transfer_request
+    old, sibling = pair.jobs
+    text = f"工单 #{old.task_id} 和工单 #{sibling.task_id} 中有一张要换人。请改派给焊sir。"
+    turn = await thread_store.start_turn(pair.db, pair.chat.id, text, origin="person", assignment_source=quoted_reference(pair))
+    source = await assignment_context.resolve_assignment_context(pair.db, owner, turn.id)
+    with pytest.raises(ValueError, match="工单"):
+        await assignment_context.resolve_card(pair.db, owner, source, pair.staff[1].id, {"task_id":sibling.task_id})
+
+
+@pytest.mark.parametrize("outside", ["owner", "project"])
+async def test_receipt_does_not_authorize_an_outside_transfer(transfer_request, owner, outside):
+    pair, _ = transfer_request
+    staff = pair.staff[0]
+    card_owner, project = owner, "P"
+    if outside == "owner":
+        card_owner = owner + "-other"
+        staff = await agent_store.create_agent(pair.db, owner_id=card_owner, name="Elsewhere")
+    else:
+        project = "Other project"
+    card = await feature_tasks.route(pair.db, owner_id=card_owner, agent_id=staff.id, project=project,
+        event_key="outside", title="External card", text="external")
+    text = f"工单 #{card['task_id']}，改派给焊sir；工单 #{pair.jobs[1].task_id} 保持不变"
+    turn = await thread_store.start_turn(pair.db, pair.chat.id, text, origin="person", assignment_source=quoted_reference(pair))
+    with pytest.raises(service.TeamError, match="任务编号"):
+        await assignment_context.resolve_assignment_context(pair.db, owner, turn.id)
+
+
+async def test_receipt_transfer_cannot_use_changed_or_unfrozen_destination_epoch(transfer_request, owner):
+    from sqlalchemy import select
+    from app.db.models import Event
+    pair, text = transfer_request
+    old, sibling = pair.jobs
+    turn = await thread_store.start_turn(pair.db, pair.chat.id, text, origin="person", assignment_source=quoted_reference(pair))
+    event = await pair.db.scalar(select(Event).where(Event.turn_id == turn.id, Event.type == "turn.started"))
+    assert event.data["reference_epochs"][str(old.task_id)] == 1
+    scope = await pair.db.get(FeatureScope, old.task_id)
+    scope.assignment_epoch = 2
+    await pair.db.commit()
+    for stamps in (event.data["reference_epochs"], {str(sibling.task_id):1}):
+        event.data = {**event.data, "reference_epochs":stamps}
+        await pair.db.commit()
+        source = await assignment_context.resolve_assignment_context(pair.db, owner, turn.id)
+        with pytest.raises(ValueError, match="改派|负责人"):
+            await assignment_context.resolve_card(pair.db, owner, source, pair.staff[1].id, {"task_id":old.task_id})
+
+
 @pytest.mark.parametrize("supplied_id", [False, True])
 async def test_quoting_b_receipt_selects_only_b_card(receipt_pair, owner, supplied_id):
     pair = receipt_pair

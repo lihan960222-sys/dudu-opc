@@ -23,6 +23,7 @@ class AssignmentContext:
     reply_to_turn_id: int | None
     reference_event_key: str | None
     quoted_owner: dict | None
+    receipt_task_id: int | None = None
 
 
 def status_only(text):
@@ -136,12 +137,15 @@ async def dispatch_receipt_reference(db, owner, thread_id, ref_key, *, before_tu
     return job, scope, prior
 
 
+_TASK_REFERENCE = r"(?:任务\s*#?\s*|工单\s*#?\s*|\btask\s*#\s*|(?<![a-z0-9_/.:?&=-])#)(\d+)(?![\da-z_])"
+
+
 def _text_task_references(text):
     # A URL fragment, issue number or quoted history is not an owner-supplied task number.
     first = text.strip().splitlines()[0] if text.strip() else ""
     first = re.sub(r"https?://[^\s<>，。；、！]+", "", first, flags=re.I)
     ids, excluded = [], set()
-    for match in re.finditer(r"(?:任务\s*#?\s*|工单\s*#?\s*|\btask\s*#\s*|(?<![a-z0-9_/.:?&=-])#)(\d+)(?![\da-z_])", first, re.I):
+    for match in re.finditer(_TASK_REFERENCE, first, re.I):
         before, after = first[max(0,match.start()-24):match.start()], first[match.end():]
         unrelated = (re.search(r"(?:与|和|跟)[^，。；;]{0,8}$", before)
                      and re.match(r"\s*(?:完全)?(?:无关|不相关|没关系)", after))
@@ -211,24 +215,31 @@ async def resolve_assignment_context(db, owner_id, turn_id):
     text_ids, excluded = _text_task_references(text)
     # A verified quote can supply background without making its old card the target.
     ids = [task_id for task_id in ids if task_id not in excluded]
-    if not ids:
+    first = text.strip().partition("\n")[0]
+    transfer_from_text = receipt_job and any(i != receipt_job.task_id for i in text_ids) and _TRANSFER.search(first)
+    if transfer_from_text:
+        directed = _transfer_references(first).intersection(text_ids)
+        ids = [i for i in text_ids if i in directed] if directed else [*ids, *text_ids]
+    elif not ids:
         ids.extend(text_ids)
     if ids:
         query = select(WorkItem.id).join(FeatureScope, FeatureScope.task_id == WorkItem.id).where(
             WorkItem.owner_id == owner_id, WorkItem.id.in_(ids))
         if project:
             query = query.where(steward_task_scope(owner_id, project, thread.id))
+        elif transfer_from_text:
+            query = query.where(WorkItem.id.in_(_chat_tasks(owner_id, thread.id)))
         if set(await db.scalars(query)) != set(ids):
             raise service.TeamError("assignment_reference_scope", "任务编号不属于当前老板或项目。")
     members = await db.execute(select(Agent.id, Agent.name).where(Agent.owner_id == owner_id,
         Agent.team_id == team.id, Agent.id != team.lead_agent_id, Agent.archived_at.is_(None)))
-    first = text.strip().partition("\n")[0]
     named = []
     for agent_id, name in members:
         # Only a directly addressed employee may replace an existing assignee.
         # Merely mentioning a colleague or quoting their output does not name a recipient.
         who = re.escape(name)
         directed = (rf"(?:^|[，。；,;！!\s])(?:这单|这项任务|这件事|这份工作)?(?:请|麻烦)?(?:让|叫|(?:改派|转交|交接|改交|交|分配|转|派)给|换成|由)\s*{who}(?![a-zA-Z0-9_])"
+                    rf"|{_TASK_REFERENCE}\s*(?:改派|转交|交接|改交)给\s*{who}(?![a-zA-Z0-9_])"
                     rf"|(?:^|[，。；,;！!\s]){who}\s*(?:接手|接办|负责)"
                     rf"|\b(?:assign|reassign|hand|give)\b[^.?!\n]{{0,60}}?\bto\s+{who}\b|\bask\s+{who}\s+to\b")
         if re.search(directed, first, re.I):
@@ -236,7 +247,8 @@ async def resolve_assignment_context(db, owner_id, turn_id):
     attachments = _attachments(thread.id, started)
     return AssignmentContext(turn.id, thread.id, direct.event_key if direct else f"owner-turn-{turn.id}",
                              text, attachments, project, tuple(dict.fromkeys(ids)), tuple(named),
-                             reference_epochs, cited, source.get("reference_event_key"), quoted_owner)
+                             reference_epochs, cited, source.get("reference_event_key"), quoted_owner,
+                             receipt_job.task_id if receipt_job else None)
 
 
 def _chat_tasks(owner, thread_id):
@@ -399,6 +411,31 @@ async def steward_context(db, owner, turn):
                   **({"topic":r.topic[:80]} if r.topic else {})} for r in rows]},ensure_ascii=False)
 
 
+_TRANSFER = re.compile(r"给错人|派错人|改派|转交给|交接给|改交给|换.{0,20}接手|\breassign\b", re.I)
+
+
+def _transfer_references(text):
+    """Find unambiguous card numbers in the owner's transfer instructions."""
+    targets = set()
+    for sentence in re.split(r"[。；;！？!?]|\.(?=\s|$)", text):
+        topics = set()
+        for clause in re.split(r"[，,]", sentence):
+            clause = clause.strip()
+            if topic := re.fullmatch(_TASK_REFERENCE, clause, re.I):
+                topics.add(int(topic[1]))
+                continue
+            match = _TRANSFER.search(clause)
+            if match and not re.search(r"(?:不要|不必|不用|不准|禁止|别|勿|\bnot\b|\bnever\b)", clause[:match.start()], re.I):
+                ids, _ = _text_task_references(clause)
+                candidates = set(ids)
+                if not ids and re.fullmatch(r"(?:请|麻烦|please)?\s*", clause[:match.start()], re.I):
+                    candidates = topics
+                if len(candidates) == 1:
+                    targets.update(candidates)
+            topics.clear()
+    return targets
+
+
 async def resolve_card(db, owner, context, target, args):
     """Bind the lead's selection to a visible card. An owner reference takes precedence."""
     ids = list(context.reference_task_ids)
@@ -416,8 +453,8 @@ async def resolve_card(db, owner, context, target, args):
         # Model-selected IDs, continuation hints and matching titles cannot undo
         # the owner's explicit separation from the referenced work.
         return None
-    transfer = bool(context.named_agent_ids and re.search(
-        r"给错人|派错人|改派|转交给|交接给|改交给|换.{0,20}接手|\breassign\b", context.original_text.partition("\n")[0], re.I))
+    first = context.original_text.partition("\n")[0]
+    transfer = bool(context.named_agent_ids and _TRANSFER.search(first))
     query = select(WorkItem, FeatureScope).join(FeatureScope, FeatureScope.task_id == WorkItem.id).where(
         WorkItem.owner_id == owner)
     if not ids:
@@ -429,7 +466,14 @@ async def resolve_card(db, owner, context, target, args):
             query = query.where(WorkItem.id.in_(_chat_tasks(owner, context.thread_id)))
     if ids:
         rows = (await db.execute(query.where(WorkItem.id.in_(ids)))).all()
-        if len(rows) > 1 and context.named_agent_ids:
+        if len(rows) > 1 and transfer:
+            # The named recipient may already own a sibling the owner wants to
+            # keep. Only narrow to cards explicitly identified for transfer.
+            directed = _transfer_references(first)
+            rows = [r for r in rows if r[0].id in directed and (claim is None or r[0].id == claim)]
+            if not rows:
+                raise ValueError("请明确要改派的工单编号；本次选择与老板的改派要求不符。")
+        elif len(rows) > 1 and context.named_agent_ids:
             rows = [r for r in rows if r[0].agent_id in context.named_agent_ids]
     else:
         continuing = transfer or args.get("assignment_intent") == "continue"
@@ -464,6 +508,11 @@ async def resolve_card(db, owner, context, target, args):
         raise ValueError("请结合老板的原话和当前对话，从可见工单中选择并传入 task_id。仍无法区分时再询问老板。候选：" + choices)
     card, scope = rows[0]
     expected = context.reference_epochs.get(str(card.id))
+    if context.receipt_task_id is not None and card.id != context.receipt_task_id:
+        if claim is not None and claim != card.id:
+            raise ValueError(f"老板要求改派工单 #{card.id}，请用这个编号重新派工。")
+        if expected is None:
+            raise ValueError(f"这条消息没有记录工单 #{card.id} 当时的负责人版本，请核对后改派。")
     _check_reference_epoch(card.id, expected, scope)
     if card.agent_id != target and target not in context.named_agent_ids:
         raise ValueError(f"任务 #{card.id} 由员工 {card.agent_id} 经办，请按原负责人续办。")
