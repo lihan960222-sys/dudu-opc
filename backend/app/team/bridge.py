@@ -126,13 +126,26 @@ class TeamBridge:
                 approval_id = await project_apps.claim(tool, args)
                 if approval_id is None:
                     raise service.TeamError('not_approved', 'This project call has no active permission.')
-            async with self.runtime.session() as db:
-                allowed = await consume_allowed_approval(db, self.run.turn_id, self.run.owner_token, tool, args,
-                                                         return_id=True, approval_id=approval_id)
-            if not allowed:
-                result = {'error': 'This call has no matching, unused approval.', 'code': 'not_approved'}
+            decision = (policy.automatic(tool, self.run.ctx.approval_mode, self.run.ctx.team, args)
+                        if approval_id is None else None)
+            if decision is not None and decision[0] == 'allowed':
+                # The single policy check already allowed this call. Record the decision and run
+                # it: asking for a one-use approval could not change the answer.
+                async with self.runtime.session() as db:
+                    from app.services import thread_store as store
+                    await store.append_turn_event(db, self.run.turn_id, self.run.owner_token,
+                                                  'tool.decision', {'tool': tool, 'reason': decision[1]})
+                result = await self.execute(name, args, approval_id=None)
+            elif decision is not None:
+                result = {'error': decision[1], 'code': 'outside_scope'}
             else:
-                result = await self.execute(name, args, approval_id=allowed)
+                async with self.runtime.session() as db:
+                    allowed = await consume_allowed_approval(db, self.run.turn_id, self.run.owner_token, tool, args,
+                                                             return_id=True, approval_id=approval_id)
+                if not allowed:
+                    result = {'error': 'This call has no matching, unused approval.', 'code': 'not_approved'}
+                else:
+                    result = await self.execute(name, args, approval_id=allowed)
         except service.TeamError as exc:
             result = {'error': str(exc), 'code': exc.code}
         except Exception:
