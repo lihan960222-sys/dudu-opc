@@ -200,6 +200,9 @@ def requested_output_check(check, text):
             commands.append(command)
     files = [entry for entry in check.get("files", []) if entry["path"] in text
              or entry["path"].replace("/", "\\") in text]
+    files = [{**entry, "scope":"role"} if re.search(
+        r"(?:工作目录|岗位目录|项目根目录)(?:下|里)?(?:的)?\s*[`\"']?" +
+        re.escape(entry["path"]).replace("/", r"[/\\]"), text) else entry for entry in files]
     if commands:
         return {"kind": "commands", "commands": commands, **({"files": files} if files else {})}
     return {"kind": "files", "files": files} if files else {"kind": "report"}
@@ -487,12 +490,20 @@ async def handoff_progress(db, job):
             FeatureSession,FeatureSession.thread_id==Thread.id).where(FeatureSession.task_id==job.task_id,
                 FeatureSession.assignment_epoch==prior.assignment_epoch, Thread.owner_id==job.owner_id,
                 Thread.agent_id==prior.assignee_agent_id, Turn.id==prior.assignee_turn_id)
-        outputs = await db.scalars(select(Event.data).where(Event.turn_id.in_(turns), Event.type=="tool.completed"))
+        outputs = list(await db.scalars(select(Event.data).where(Event.turn_id.in_(turns), Event.type=="tool.completed")))
+        if verdict and verdict.get("turn_id") == prior.assignee_turn_id:
+            outputs.append({"file_receipts":[entry for entry in verdict.get("evidence", [])
+                                            if entry.get("operation") == "host_readback"]})
+        seen = set()
         for output in outputs:
             entries = [output["file_receipt"]] if output.get("file_receipt") else output.get("file_receipts",[])
             for receipt in entries:
-                if receipt.get("operation") not in ("fileChange","write_text","write","update","add") or not receipt.get("path"):
+                if receipt.get("operation") not in ("fileChange","write_text","write","update","add","host_readback") or not receipt.get("path"):
                     continue
+                identity = (receipt.get("root"),receipt.get("scope"),receipt["path"],receipt.get("sha256"))
+                if identity in seen:
+                    continue
+                seen.add(identity)
                 summary["file_receipts"] += 1
                 if not files or len(summary["accessible_files"])>=24:
                     continue

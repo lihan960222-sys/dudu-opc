@@ -44,6 +44,7 @@ async def test_scoped_steward_offers_real_employee_work_even_for_short_questions
     assert "ask_agent" not in tools
     assert tools["delegate"]["inputSchema"]["properties"]["mode"]["enum"] == ["work"]
     assert "Use ask_agent" not in instructions
+    assert "Set read_only" not in instructions
     assert any(t["name"] == "ask_agent" for t in Server(tmp_path).tools)
     assert any(t["name"] == "ask_agent" for t in Server(tmp_path, project_consult=True).tools)
 
@@ -58,15 +59,30 @@ def test_steward_cannot_turn_its_plan_into_mandatory_project_checks():
     assert requested_output_check(proposal, "先运行 pytest，再把结果存到 out/result.txt") == {
         "kind": "commands", "commands": [command], "files": [path]}
     assert requested_output_check(proposal, "pytest 输出 all passed，再写 out/result.txt") == proposal
+    assert requested_output_check({"kind":"inspection"}, "看看这个软件能否启动，看到窗口再关闭。") == {"kind":"report"}
 
 
-async def test_steward_dispatch_carries_owner_goal_without_invented_command(sessions, owner, tmp_path, monkeypatch):
+def test_steward_file_scope_follows_explicit_owner_working_folder():
+    from app.services.assignment_context import requested_output_check
+    check = {"kind":"files", "files":[{"scope":"task","path":"Dudu实机测试/C02.txt"}]}
+    assert requested_output_check(check, "写入自己工作目录下的 Dudu实机测试/C02.txt") == {
+        "kind":"files", "files":[{"scope":"role","path":"Dudu实机测试/C02.txt"}]}
+    assert requested_output_check(check, "写入任务目录下的 Dudu实机测试/C02.txt") == check
+
+
+@pytest.mark.parametrize("optional_config_broken", [False, True])
+async def test_steward_dispatch_carries_owner_goal_without_invented_command(sessions, owner, tmp_path, monkeypatch, optional_config_broken):
     from app.db.models import AgentJobEvent
     from app.services.assignment_context import employee_input
     from app.services.codex_adapter import CodexAdapter
     from app.services.thread_hub import ThreadHub
     monkeypatch.setattr(settings, "STEWARD_STRICT_OWNER", owner)
     monkeypatch.setenv("FEISHU_CONFIG", str(tmp_path / "no-feishu.json"))
+    if optional_config_broken:
+        from app.team import feishu_assignment
+        def broken_optional_config():
+            raise ValueError("模拟二狗专属配置不可用")
+        monkeypatch.setattr(feishu_assignment, "configuration", broken_optional_config)
     original = "打开软件，看到界面后再关闭。"
     async with sessions() as db:
         lead = await agent_store.create_agent(db, owner_id=owner, name="Lead", make_lead=True)
@@ -85,6 +101,12 @@ async def test_steward_dispatch_carries_owner_goal_without_invented_command(sess
     async with sessions() as db:
         messages, _ = await employee_input(db, job)
         assert messages == [{"text": original, "turn_id": turn.id}]
+        payload = await db.scalar(select(AgentJobEvent.detail).where(AgentJobEvent.job_id == job.id,
+                                 AgentJobEvent.kind == "dispatch_content"))
+        assert payload["messages"] == messages
+        assert payload["brief"] == "确认软件能正常打开，再关闭。"
+        from app.services.assignment_dispatch import render
+        assert render(payload) in jobs.assignment_prompt(job, payload)
         check = await db.scalar(select(AgentJobEvent.detail).where(AgentJobEvent.job_id == job.id,
                                 AgentJobEvent.kind == "completion_check"))
         assert check == {"kind": "report"}

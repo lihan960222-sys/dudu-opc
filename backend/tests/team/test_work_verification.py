@@ -117,16 +117,17 @@ async def test_native_file_delivery_uses_host_readback_after_terminal_write(tmp_
     root = tmp_path / "employee"
     root.mkdir()
     artifact = root / "C02.txt"
-    artifact.write_bytes(b"C02\n37+58=95")
-    job = NS(assignee_thread_id=1, assignee_agent_id=8, owner_id="owner", task_id=2)
+    job = NS(id=10, assignee_thread_id=1, assignee_agent_id=8, owner_id="owner", task_id=2)
     turn = NS(id=9, result="Wrote C02.txt")
-    check = verify.contract({"kind":"files", "files":[{"scope":"task","path":"C02.txt"}]})
+    check = verify.contract({"kind":"files", "files":[{"scope":"role","path":"C02.txt"}]})
     db = AsyncMock()
     async def get(model, key):
         if model == Thread:
             return NS(workspace_path=str(root), agent_id=8)
         return NS(role_path=str(root), owner_id="owner", id=8)
     db.get.side_effect = get
+    db.scalar.return_value = {"files":[{"scope":"role","path":"C02.txt","exists":False,"sha256":None}]}
+    artifact.write_bytes(b"C02\n37+58=95")
     db.scalars.return_value = [{"command_receipt":{"root":str(root),"cwd":".",
         "command":"write the artifact using the native terminal", "status":"completed","exit_code":0}}]
     result = await verify.assess(db, job, turn, check)
@@ -135,3 +136,47 @@ async def test_native_file_delivery_uses_host_readback_after_terminal_write(tmp_
     assert result["evidence"][0]["operation"] == "host_readback"
     artifact.unlink()
     assert (await verify.assess(db, job, turn, check))["state"] == "missing"
+
+
+@pytest.mark.asyncio
+async def test_native_existing_file_is_observed_without_claiming_a_new_delivery(tmp_path):
+    artifact = tmp_path / "result.txt"
+    artifact.write_bytes(b"old unrelated content")
+    digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
+    job = NS(id=10, assignee_thread_id=1, assignee_agent_id=8, owner_id="owner", task_id=2)
+    turn = NS(id=9, result="ok")
+    db = AsyncMock()
+    async def get(model, key):
+        return (NS(workspace_path=str(tmp_path), agent_id=8) if model == Thread else
+                NS(role_path=str(tmp_path), owner_id="owner", id=8))
+    db.get.side_effect = get
+    db.scalars.return_value = []
+    db.scalar.return_value = {"files":[{"scope":"role","path":"result.txt","exists":True,"sha256":digest}]}
+    result = await verify.assess(db, job, turn, {"kind":"files","files":[{"scope":"role","path":"result.txt"}]})
+    assert result["state"] == "files_observed"
+    assert result["evidence"][0]["change"] == "unchanged"
+
+
+@pytest.mark.asyncio
+async def test_native_task_file_does_not_match_another_file_in_role_root(tmp_path):
+    (tmp_path / "result.txt").write_bytes(b"wrong location")
+    job = NS(id=10, assignee_thread_id=1, assignee_agent_id=8, owner_id="owner", task_id=2)
+    turn = NS(id=9, result="done")
+    db = AsyncMock()
+    async def get(model, key):
+        return (NS(workspace_path=str(tmp_path), agent_id=8) if model == Thread else
+                NS(role_path=str(tmp_path), owner_id="owner", id=8))
+    db.get.side_effect = get
+    db.scalars.return_value = []
+    db.scalar.return_value = None
+    result = await verify.assess(db, job, turn, {"kind":"files","files":[{"scope":"task","path":"result.txt"}]})
+    assert result["state"] == "missing"
+
+
+def test_native_output_baseline_distinguishes_absent_and_existing_files(tmp_path):
+    (tmp_path / "old.txt").write_bytes(b"existing")
+    check = {"kind":"files", "files":[{"scope":"role","path":"new.txt"},
+                                       {"scope":"role","path":"old.txt"}]}
+    before = verify.capture_outputs(tmp_path, 2, check)
+    assert before["files"][0]["exists"] is False
+    assert before["files"][1]["sha256"] == hashlib.sha256(b"existing").hexdigest()

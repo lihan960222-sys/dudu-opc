@@ -1632,7 +1632,9 @@ class Jobs:
         else:
             intro += ('Answer the person with what is now known. '
                       'A verified_document is a host tool receipt: relay the link and the confirmed outcome. '
-                      'host_check reports files_verified only for matched file bytes; inspected only proves the recorded reads. '
+                      'host_check files_verified confirms current file bytes and a write receipt or change since dispatch. '
+                      'files_observed confirms existing contents that may predate this job; review the preview against '
+                      'the owner goal before accepting it. inspected only proves the recorded reads. '
                       'reported means an employee submitted text for your review; evaluate the substance before acceptance. '
                       'Only report a missing capability if the actual tool inventory or error establishes it. '
                       'If work is blocked, keep responsibility and give the verified next action.')
@@ -1751,6 +1753,15 @@ class Jobs:
                 async with self.rt.session() as db:
                     from app.services.assignment_dispatch import content
                     payload = (await content(db, current)).detail
+                    if (payload.get("check") or {}).get("files"):
+                        from pathlib import Path
+                        from app.team.work_verification import capture_outputs
+                        employee = await db.get(Agent, current.assignee_agent_id)
+                        assigned_thread = await db.get(Thread, thread_id)
+                        if employee and employee.role_path and Path(assigned_thread.workspace_path) == Path(employee.role_path):
+                            # Native terminal writes need not emit fileChange events.
+                            event(db, current, "output_baseline", await asyncio.to_thread(
+                                capture_outputs, Path(employee.role_path), current.task_id, payload["check"]))
                     await db.commit()
                 prompt = self.assignment_prompt(current, payload)
                 if payload["messages"]:

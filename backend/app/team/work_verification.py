@@ -180,6 +180,26 @@ def local_receipt(call, result):
         return None
 
 
+def project_artifact(root, task_id, item):
+    relative = item["path"]
+    if item["scope"] == "task":
+        relative = f"任务/{task_id}/{relative}"
+    return _project_path(relative, root)[0]
+
+
+def capture_outputs(root, task_id, check):
+    files = []
+    for item in check.get("files", []):
+        try:
+            path = project_artifact(root, task_id, item)
+            exists = path.is_file()
+            digest = _content_digest(path) if exists else None
+        except (OSError, ValueError):
+            exists, digest = None, None
+        files.append({**item, "exists":exists, "sha256":digest})
+    return {"files":files}
+
+
 async def assess(db,job,turn,check):
     text=(turn.result or "").strip()
     if text.startswith("BLOCKED:"):
@@ -240,29 +260,57 @@ async def assess(db,job,turn,check):
                 return files
             verified.extend(files["evidence"])
         return {"state":"commands_verified","evidence":verified}
+    baseline = await db.scalar(select(AgentJobEvent.detail).where(
+        AgentJobEvent.job_id == job.id, AgentJobEvent.kind == "output_baseline")
+        .order_by(AgentJobEvent.id.desc()).limit(1)) if project else None
+    before = (baseline or {}).get("files", []) if isinstance(baseline, dict) else []
     verified=[]
+    observed = False
     for item in check["files"]:
-        actual=next((r for r in evidence if (r["scope"]==item["scope"] or project and r["scope"]=="role") and r["path"].casefold()==item["path"].casefold()
-                    and "sha256" in r),None)
         try:
             if project:
-                path,_=_project_path(item["path"],root)
+                path = project_artifact(root, job.task_id, item)
                 digest=_content_digest(path)
             else:
                 data=fs.call("read_text",item)["text"].encode("utf8")
                 digest=hashlib.sha256(data).hexdigest()
         except (OSError,ValueError):
             digest=None
-        if project and digest and actual is None:
-            # Native employees may produce files through any tool, including a
-            # terminal. Verify the requested artifact directly instead of requiring
-            # a fileChange event that only the patch tool emits.
-            actual = {"operation":"host_readback", "scope":"role", "root":str(root),
-                      "path":item["path"], "sha256":digest}
+        if project:
+            if not digest:
+                return {"state":"missing", "detail":"未找到可读的交付文件：" + item["scope"] + "/" + item["path"]}
+            prior = next((entry for entry in before if entry["scope"] == item["scope"]
+                          and entry["path"] == item["path"]), None)
+            change = ("new" if prior and prior.get("exists") is False else
+                      "unchanged" if prior and prior.get("sha256") == digest else
+                      "changed" if prior and prior.get("sha256") else "unknown")
+            matched = False
+            for receipt in evidence:
+                try:
+                    matched |= (project_artifact(root, job.task_id, receipt) == path
+                                and receipt.get("sha256") == digest)
+                except (KeyError, OSError, ValueError):
+                    pass
+            observed |= change not in ("new", "changed") and not matched
+            actual = {"operation":"host_readback", **item, "root":str(root),
+                      "sha256":digest, "change":change}
+            try:
+                with path.open("rb") as stream:
+                    sample = stream.read(8193)
+                if b"\0" not in sample:
+                    actual.update(preview=sample[:8192].decode("utf-8", errors="replace"),
+                                  preview_complete=len(sample) <= 8192)
+            except OSError:
+                pass
+            verified.append(actual)
+            continue
+        actual=next((r for r in evidence if r["scope"]==item["scope"] and r["path"].casefold()==item["path"].casefold()
+                    and "sha256" in r),None)
         if not actual or not digest or actual["sha256"]!=digest:
             return {"state":"missing","detail":"缺少与当前内容一致的文件回执："+item["scope"]+"/"+item["path"]}
         verified.append(actual)
-    return {"state":"files_verified","evidence":verified}
+    return {"state":"files_observed" if observed else "files_verified", "evidence":verified,
+            **({"detail":"文件存在；本轮未证实其发生变化，请结合当前内容和老板目标核对。"} if observed else {})}
 
 
 async def queue_verification(db,job,turn,detail):

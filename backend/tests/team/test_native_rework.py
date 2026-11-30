@@ -1,8 +1,11 @@
 """A native project rework keeps its prior job distinct from Feishu metadata."""
 from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock
+
+from sqlalchemy import select
 
 from app.core.config import settings
-from app.db.models import AgentJob
+from app.db.models import AgentJob, AgentJobEvent
 from app.services import agent_store, thread_store
 from app.services.codex_adapter import CodexAdapter
 from app.services.thread_hub import ThreadHub
@@ -48,3 +51,56 @@ async def test_local_rework_with_feishu_capabilities_preserves_prior_job(session
         "task_id":prior.task_id,"rework":True,"progress_review":{"decision":"continue"}}, reply="resume")
     assert next_job.task_id == prior.task_id and next_job.id != prior.id
     assert next_job.rework
+
+
+async def test_employee_starts_with_saved_dispatch_and_pre_write_file_baseline(sessions, owner, tmp_path, monkeypatch):
+    from app.services.assignment_dispatch import content, render
+    from app.feishu.dispatch_receipt import describe
+    monkeypatch.setattr(settings, "STEWARD_STRICT_OWNER", owner)
+    monkeypatch.setenv("FEISHU_CONFIG", str(tmp_path / "none.json"))
+    original = "请在自己工作目录下的 result.txt 写入测试结果。"
+    async with sessions() as db:
+        lead = await agent_store.create_agent(db, owner_id=owner, name="Lead", make_lead=True)
+        employee = await agent_store.create_agent(db, owner_id=owner, name="Jensen", provider="codex")
+        await service.change_member(db, owner, employee.id)
+        employee.role_path = str(tmp_path)
+        chat = await thread_store.create_thread(db, owner_id=owner, agent_id=lead.id, provider="codex")
+        source = await thread_store.start_turn(db, chat.id, original, origin="person")
+        worker_chat = await thread_store.create_thread(db, owner_id=owner, agent_id=employee.id,
+                                                       provider="codex", workspace_path=str(tmp_path))
+    run = NS(agent_id=lead.id, thread_id=chat.id, turn_id=source.id, owner_token=source.owner_token,
+             ctx=NS(approval_mode="ask", team=NS(team_id=lead.team_id, origin="person")))
+    rt = NS(session=sessions, owner_id=owner, adapters={"codex":CodexAdapter()}, hub=ThreadHub())
+    jobs = Jobs(rt)
+    job = await jobs.enqueue(run, {"agent_id":employee.id,"brief":"补充：结果包含标记 C03。","project":"P",
+        "completion_check":{"kind":"files","files":[{"scope":"role","path":"result.txt"}]}}, reply="resume")
+    async with sessions() as db:
+        row = await db.get(AgentJob, job.id)
+        row.status, row.assignee_thread_id = "running", worker_chat.id
+        saved = (await content(db, row)).detail
+        await db.commit()
+    prompts = []
+    async def send(thread_id, prompt, **kwargs):
+        prompts.append(prompt)
+        async with sessions() as db:
+            before = await db.scalar(select(AgentJobEvent.detail).where(
+                AgentJobEvent.job_id == job.id, AgentJobEvent.kind == "output_baseline"))
+            assert before["files"][0]["exists"] is False
+            turn = await thread_store.start_turn(db, thread_id, prompt, internal=True)
+        (tmp_path / "result.txt").write_bytes(b"C03 result")
+        return turn
+    rt.send_turn = send
+    monkeypatch.setattr(jobs, "_finish_execution", AsyncMock())
+    await jobs._start(job.id)
+    assert len(prompts) == 1 and render(saved) in prompts[0]
+    async with sessions() as db:
+        receipt = await describe(db, owner, job.root_id)
+        assert render(saved) in receipt[0]["text"]
+        row = await db.get(AgentJob, job.id)
+        row.answer = "后续补充：核对 C03。"
+        revised = await content(db, row)
+        assert revised.detail["messages"] == saved["messages"]
+        await db.commit()
+        versions = await describe(db, owner, job.root_id)
+        assert len(versions) == 2
+        assert "后续补充：核对 C03。" in versions[1]["text"]

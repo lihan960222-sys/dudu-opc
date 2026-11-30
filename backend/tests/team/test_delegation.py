@@ -14,7 +14,8 @@ from tests.services.thread_harness import sessions, owner, cleanup, wait_until  
 from tests.team.test_collaboration import Engine
 
 
-async def test_reassign_fences_late_receipt(sessions, owner, tmp_path):
+@pytest.mark.parametrize("file_source", ["fileChange", "host_readback"])
+async def test_reassign_fences_late_receipt(sessions, owner, tmp_path, file_source):
     from app.db.models import Approval, FeatureScope, WorkItem
     from app.services import feature_tasks
     # This case creates durable feature records that outlive the chat teardown
@@ -41,8 +42,14 @@ async def test_reassign_fences_late_receipt(sessions, owner, tmp_path):
         output = tmp_path/"first"/"result.md"
         output.write_bytes(b"original")
         digest = hashlib.sha256(b"original").hexdigest()
-        await thread_store._add_event(db,first.id,"tool.completed",{"file_receipts":[{"operation":"fileChange",
-            "scope":"role","root":str(tmp_path/"first"),"path":"result.md","sha256":digest}]},turn.id)
+        receipt = {"operation":file_source, "scope":"role","root":str(tmp_path/"first"),
+                   "path":"result.md","sha256":digest}
+        if file_source == "fileChange":
+            await thread_store._add_event(db,first.id,"tool.completed",{"file_receipts":[receipt]},turn.id)
+        else:
+            from app.db.models import AgentJobEvent
+            db.add(AgentJobEvent(job_id=job_id,kind="completion_evidence",
+                                detail={"state":"files_verified","turn_id":turn.id,"evidence":[receipt]}))
         await db.commit()
         ask = await thread_store.create_approval(db, thread_id=first.id, turn_id=turn.id,
             request_id="write", tool="feature_files.write_text", input={"path":"result","text":"old"})
