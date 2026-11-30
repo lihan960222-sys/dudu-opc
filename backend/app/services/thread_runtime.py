@@ -1428,6 +1428,12 @@ class ThreadRuntime:
                                     app_settings.get("TEAM_LEAD_AUTO"), origin=team_origin,
                                     delegation_enabled=agent.delegation_enabled, configuration_allowed=configuration_allowed,
                                     setup_allowed=setup_allowed, strict_hierarchy=settings.STEWARD_STRICT_OWNER == self.owner_id)
+                if (ctx.team.is_lead and ctx.team.strict_hierarchy and team_origin == "person"
+                        and person_is_owner and not internal and thread.kind == "chat"
+                        and ctx.approval_mode in ("accept_edits", "full_access") and thread.provider == "codex"):
+                    from app.services import employee_runtime
+                    ctx.native_lead = (employee_runtime.native_enabled(self.owner_id, agent.id)
+                                       and employee_runtime.native_shell_enabled(self.owner_id, agent.id))
                 from app.team import prompt as team_prompt
                 async with self.session() as db:
                     policy, listing = await team_prompt.parts(db, team=team, agent=agent, owner_id=self.owner_id)

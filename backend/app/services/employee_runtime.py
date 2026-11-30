@@ -283,7 +283,7 @@ _NATIVE_ENV_SECRETS = frozenset({
 })
 
 
-def _native_environment(home: Path, source=None) -> dict[str, str]:
+def native_host_environment(source=None) -> dict[str, str]:
     """The environment the owner's own shell would inherit, unchanged.
 
     A native employee sees the same LOCALAPPDATA, APPDATA, USERPROFILE, PATH, proxy and
@@ -293,6 +293,11 @@ def _native_environment(home: Path, source=None) -> dict[str, str]:
     source = os.environ if source is None else source
     env = {key: value for key, value in source.items()
            if key.upper() not in _NATIVE_ENV_SECRETS and not key.upper().startswith("SUPARAGENT_")}
+    return env
+
+
+def _native_environment(home: Path, source=None) -> dict[str, str]:
+    env = native_host_environment(source)
     env["CODEX_HOME"] = env["CODEX_SQLITE_HOME"] = str(_private_directory(home))
     return env
 
@@ -811,6 +816,9 @@ def resolve_project_runtime(agent, task, *, approval_mode, readable_roots=(),
     native_shell = native_shell_enabled(agent.owner_id, agent.id)
     if native_shell and not native_allowed(agent.owner_id):
         raise BoundaryUnavailable("原生执行档只在本机所有者自己的工作站可用。")
+    # A stale switch cannot override an owner lowering the employee's edit mode.
+    native_shell = (native_shell and writable and agent.approval_mode in ("accept_edits", "full_access")
+                    and approval_mode in ("accept_edits", "full_access"))
     choice.validate((root, *peers, *protected_roots))
     from app.services import shared_library
     pins = shared_library.project_files(agent.owner_id, root)

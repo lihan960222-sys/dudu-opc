@@ -12,6 +12,10 @@ export const directoryModes = {
 } as const;
 
 export type DirectoryMode = keyof typeof directoryModes;
+export const nativeDirectoryMode = {label: "完全编辑权限", help: "使用本机 Windows 账户执行，可读写工作目录外的文件并直接联网。"} as const;
+export function staffDirectoryMode(mode?: string | null, native = false): DirectoryMode | "native" {
+  return native ? "native" : directoryMode(mode);
+}
 export function directoryMode(mode?: string | null): DirectoryMode {
   if (mode === "plan") return "plan";
   if (mode === "accept_edits" || mode === "full_access") return "accept_edits";

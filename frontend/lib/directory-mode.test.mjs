@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { canManageProjectTerminal, directoryMode, directoryModes } from "./directory-mode.ts";
+import { canManageProjectTerminal, directoryMode, directoryModes, staffDirectoryMode } from "./directory-mode.ts";
 
 test("the project terminal control is visible only to the signed-in owner", () => {
   const owner = {kind: "browser", session_id: 2, role: "owner", person_id: 1, scopes: ["admin"]};
@@ -18,4 +18,6 @@ test("OPC directory modes preserve scope when migrating legacy settings", () => 
   assert.equal(directoryMode("full_access"), "accept_edits");
   assert.equal(directoryMode("approve_for_me"), "ask");
   assert.equal(directoryMode("unknown"), "ask");
+  assert.equal(staffDirectoryMode("full_access", false), "accept_edits");
+  assert.equal(staffDirectoryMode("accept_edits", true), "native");
 });

@@ -553,6 +553,18 @@ def test_approve_for_me_keeps_attached_apps_on_the_app_gate():
         assert turn.mode == "ask" and turn.policy.reviewer == "user", launch
 
 
+def test_native_lead_is_limited_to_owner_work_and_keeps_delegation(monkeypatch):
+    monkeypatch.setattr(codex_adapter, "_project_tools_allowed", lambda: True)
+    team = SimpleNamespace(is_lead=True, strict_hierarchy=True, origin="person")
+    for enabled, mode, origin, expected in ((False, "accept_edits", "person", False),
+            (True, "plan", "person", False), (True, "accept_edits", "routine", False),
+            (True, "accept_edits", "person", True)):
+        team.origin = origin
+        run = _turn(mode, team=team, native_lead=enabled, team_launch=object())
+        assert run.handoff_enabled and run.native_lead is expected and run.tools is expected
+        assert (run.policy.sandbox == "danger-full-access") is expected
+
+
 def test_native_workstation_routing_is_independent_of_attached_tools(monkeypatch):
     monkeypatch.setattr(codex_adapter, "_project_tools_allowed", lambda: True)
     project = SimpleNamespace(writable=True, local_workstation=True)

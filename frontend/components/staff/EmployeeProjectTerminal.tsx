@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { request } from "@/lib/api";
 
-type Setting = { enabled: boolean; read_folders: string[]; outbound_network: boolean; local_workstation: boolean };
+type Setting = { enabled: boolean; read_folders: string[]; outbound_network: boolean; local_workstation: boolean; native: boolean };
 
 function entries(input: string) {
   return input.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
@@ -21,8 +21,12 @@ export function EmployeeProjectTerminal({ employee, folderSaved, busy, onChanged
   const [workstation, setWorkstation] = useState(false);
   const [network, setNetwork] = useState(false);
 
+  const [native, setNative] = useState(false);
+  const [receipt, setReceipt] = useState("");
+
   function load(result: Setting) {
     setWorkstation(result.local_workstation);
+    setNative(result.native);
     setEnabled(result.enabled);
     setFolders(result.read_folders.join("\n"));
     setNetwork(result.outbound_network);
@@ -37,14 +41,19 @@ export function EmployeeProjectTerminal({ employee, folderSaved, busy, onChanged
     return () => { active = false; };
   }, [endpoint, refresh]);
 
-  async function change(next: boolean, saveAccess = false) {
+  async function change(next: boolean, patch: {outbound_network?: boolean; read_folders?: string[]} = {}) {
     setSaving(true);
+    setReceipt("");
     setError("");
     try {
-      const body = saveAccess ? {enabled: next, read_folders: entries(folders), outbound_network: network} : {enabled: next};
-      const result = await request<Setting>(endpoint, {method: "PUT", body: JSON.stringify(body)});
+      await request<Setting>(endpoint, {method: "PUT", body: JSON.stringify({enabled: next, ...patch})});
+      const result = await request<Setting>(endpoint, {cache: "no-store"});
       load(result);
-      void onChanged?.();
+      if (patch.outbound_network !== undefined) setFolders(folders);
+      if (patch.outbound_network !== undefined && result.outbound_network !== patch.outbound_network)
+        throw new Error("联网设置没有保存，请重试。");
+      setReceipt("已保存");
+      if (patch.outbound_network === undefined) void onChanged?.();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "终端设置未能保存。");
       try { load(await request<Setting>(endpoint)); } catch { setEnabled(null); }
@@ -69,11 +78,12 @@ export function EmployeeProjectTerminal({ employee, folderSaved, busy, onChanged
       {!workstation && <label className="dp-field"><span>可额外读取的资料或软件目录（每行一个绝对路径）</span>
         <textarea className="dp-input" value={folders} disabled={busy || saving}
           onChange={event => setFolders(event.target.value)} /></label>}
-      <label><input type="checkbox" checked={network} disabled={busy || saving}
-        onChange={event => setNetwork(event.target.checked)} /> 允许项目终端直接联网</label>
-      <small>默认关闭。开启后，员工可在终端下载依赖，也可向任意可达地址发送数据。请在员工空闲时更改。</small>
-      <button type="button" className="dp-link" disabled={busy || saving}
-        onClick={() => void change(true, true)}>保存访问范围</button>
+      <label><input type="checkbox" checked={native || network} disabled={native || busy || saving}
+        onChange={event => void change(true, {outbound_network: event.target.checked})} /> 允许项目终端直接联网</label>
+      <small>{native ? "完全编辑权限允许终端联网。切换回其他权限后，恢复原来的联网设置。" : "勾选后自动保存。允许联网的终端可以下载依赖，也可以向外部地址发送数据。"}</small>
+      {!workstation && <button type="button" className="dp-link" disabled={busy || saving}
+        onClick={() => void change(true, {read_folders: entries(folders)})}>保存目录范围</button>}
+      {receipt && <small role="status">{receipt}</small>}
     </details>}
     {error && <p className="dp-error" role="alert">{error} <button type="button" className="dp-link"
       disabled={busy || saving} onClick={() => setRefresh(value => value + 1)}>重新读取</button></p>}

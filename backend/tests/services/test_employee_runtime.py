@@ -386,5 +386,15 @@ def test_native_tier_is_opt_in_and_keeps_the_v2_settings_file_untouched(tmp_path
                             approval_mode="accept_edits", team_workspaces_readable=True),
             SimpleNamespace(id=5, owner_id=owner, agent_id=employee),
             approval_mode="accept_edits", model_vendor="openai", assignment_epoch=2)
+    monkeypatch.setattr(settings, "STEWARD_STRICT_OWNER", owner)
+    role = SimpleNamespace(id=employee, owner_id=owner, role_path=str(project.root),
+                           approval_mode="accept_edits", team_workspaces_readable=True)
+    task = SimpleNamespace(id=5, owner_id=owner, agent_id=employee)
+    read_only = employee_runtime.resolve_project_runtime(role, task, approval_mode="plan",
+        model_vendor="openai", assignment_epoch=2)
+    assert not read_only.native_shell and not read_only.writable
+    role.approval_mode = "ask"
+    assert not employee_runtime.resolve_project_runtime(role, task, approval_mode="accept_edits",
+        model_vendor="openai", assignment_epoch=2).native_shell
     employee_runtime.save_native_shell(owner, employee, False)
     assert employee_runtime.native_shell_enabled(owner, employee) is False

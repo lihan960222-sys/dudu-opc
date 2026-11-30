@@ -11,7 +11,7 @@ import { collaboration, type TeamState } from "@/lib/collaboration";
 import { SharedLibrary } from "./SharedLibrary";
 import { StaffCapabilities } from "./StaffCapabilities";
 import { StaffModelFields } from "./ProfileControls";
-import { canManageProjectTerminal, directoryMode, directoryModes } from "@/lib/directory-mode";
+import { canManageProjectTerminal, directoryMode, directoryModes, nativeDirectoryMode, staffDirectoryMode } from "@/lib/directory-mode";
 import { TeamWorkspaceAccess } from "./TeamWorkspaceAccess";
 import { DeepSeekKey } from "./DeepSeekKey";
 import { EmployeeOpenAI } from "./EmployeeOpenAI";
@@ -67,7 +67,24 @@ export function StaffEditor({ agent, chatHref, lead, member, engines, members, o
     approvals:"工具审批", mcp:"MCP 工具", resume:"会话续办"};
   const [delegateWrites, setDelegateWrites] = useState(agent?.delegate_project_writes ?? false);
   const [teamFiles, setTeamFiles] = useState(agent?.team_workspaces_readable ?? false);
-  const [approvalMode, setApprovalMode] = useState(directoryMode(agent?.approval_mode));
+  const teamTerminal = team?.agents.find(person => person.id === agent?.id);
+  const canSetNative = team?.local_workstation === true && canManageProjectTerminal(session);
+  const [standaloneTerminal, setStandaloneTerminal] = useState<{native: boolean; enabled: boolean} | null>(null);
+  const [terminalError, setTerminalError] = useState("");
+  const needsTerminal = canSetNative && !!agent && teamTerminal?.project_terminal_native == null;
+  useEffect(() => {
+    if (!needsTerminal || !agent) return;
+    let current = true;
+    request<{native: boolean; enabled: boolean}>(`/staff/${agent.id}/project-terminal`).then(
+      result => { if (current) { setStandaloneTerminal(result); setTerminalError(""); } },
+      error => { if (current) setTerminalError(error instanceof Error ? error.message : "无法读取执行权限"); },
+    );
+    return () => { current = false; };
+  }, [needsTerminal, agent?.id]);
+  const native = standaloneTerminal?.native ?? teamTerminal?.project_terminal_native;
+  const terminalEnabled = standaloneTerminal?.enabled ?? teamTerminal?.project_terminal_enabled;
+  const [selectedMode, setSelectedMode] = useState<ReturnType<typeof directoryMode> | "native" | null>(null);
+  const approvalMode = selectedMode ?? staffDirectoryMode(agent?.approval_mode, native);
   const [confirm,setConfirm] = useState<ProfileTeamAction | null>(null);
   const [teamError,setTeamError] = useState("");
   const [path, setPath] = useState(
@@ -151,7 +168,7 @@ export function StaffEditor({ agent, chatHref, lead, member, engines, members, o
         name: name.trim(),
         title: title.trim() || null,
         description: summary.trim() || null,
-        ...profile, ...(ownsHost ? { approval_mode: approvalMode } : {}),
+        ...profile, ...(ownsHost ? { approval_mode: approvalMode === "native" ? "accept_edits" : approvalMode } : {}),
         ...(ownsHost && delegateWrites !== (agent?.delegate_project_writes ?? false)
           ? { delegate_project_writes: delegateWrites } : {}),
         ...(ownsHost && !workstation && !isLead && !makeLead && teamFiles !== (agent?.team_workspaces_readable ?? false)
@@ -221,6 +238,13 @@ export function StaffEditor({ agent, chatHref, lead, member, engines, members, o
           method: "PATCH", body: JSON.stringify({ can_staff_team: canStaff }),
         });
       }
+      if (selectedMode && canSetNative && (selectedMode === "native") !== !!native) {
+        step = "保存执行权限";
+        await request(`/staff/${employee.id}/project-terminal`, {
+          method: "PUT",
+          body: JSON.stringify({ enabled: selectedMode === "native" || !!terminalEnabled, native: selectedMode === "native" }),
+        });
+      }
       if (avatar) {
         step = "保存头像";
         await savePicture(employee.id, avatar);
@@ -240,11 +264,13 @@ export function StaffEditor({ agent, chatHref, lead, member, engines, members, o
                 <FolderField value={path} onChange={setPath} label="自己的工作目录" />
                 {ownsHost && <label className="dp-field">
                   <span>工作目录权限</span>
-                  <select className="dp-input" value={approvalMode} disabled={busy}
-                    onChange={e => setApprovalMode(directoryMode(e.target.value))}>
+                  <select className="dp-input" value={needsTerminal && native == null ? "" : approvalMode} disabled={busy || (needsTerminal && native == null)}
+                    onChange={e => setSelectedMode(e.target.value === "native" ? "native" : directoryMode(e.target.value))}>
+                    {needsTerminal && native == null && <option value="">{terminalError || "正在读取权限…"}</option>}
                     {Object.entries(directoryModes).map(([value, mode]) => <option key={value} value={value}>{mode.label}</option>)}
+                    {(canSetNative || approvalMode === "native") && <option value="native" disabled={!canSetNative}>{nativeDirectoryMode.label}</option>}
                   </select>
-                  <small>{workstation ? (approvalMode === "plan" ? "本轮可以查阅资料，在临时目录处理文件。项目目录保持只读。" : approvalMode === "ask" ? "员工可查阅资料和新建文件。修改已有文件或执行可能改写项目的命令前需要确认。" : "员工可在自己的目录新建和编辑文件。删除文件和可能改写项目的命令需要确认。") : directoryModes[approvalMode].help}</small>
+                  <small>{approvalMode === "native" ? nativeDirectoryMode.help : workstation ? (approvalMode === "plan" ? "本轮可以查阅资料，在临时目录处理文件。项目目录保持只读。" : approvalMode === "ask" ? "员工可查阅资料和新建文件。修改已有文件或执行可能改写项目的命令前需要确认。" : "员工可在自己的目录新建和编辑文件。删除文件和可能改写项目的命令需要确认。") : directoryModes[approvalMode].help}</small>
                 </label>}
                 {ownsHost && !isLead && !makeLead && (
                   <TeamWorkspaceAccess workstation={workstation} value={teamFiles} onChange={setTeamFiles} disabled={busy} />
@@ -379,9 +405,9 @@ export function StaffEditor({ agent, chatHref, lead, member, engines, members, o
             </>
           ) : tab === "access" ? (<>
             {accessFields}
-            {agent && !isLead && canManageProjectTerminal(session) && <EmployeeProjectTerminal
+            {agent && canManageProjectTerminal(session) && <EmployeeProjectTerminal
               key={agent.id} employee={agent.id} busy={busy} onChanged={onTeamChanged} folderSaved={!!agent.role_path && agent.role_path === path.trim()} />}
-            {agent && !isLead && ownsHost && !canManageProjectTerminal(session) &&
+            {agent && ownsHost && !canManageProjectTerminal(session) &&
               <small>用老板账号登录后，可在这里设置员工的项目终端。</small>}
             <div className="dp-cap-row"><span>工作记忆</span><small>{agent?.memory_enabled === false ? "已关闭" : "已开启"}</small></div>
             {onOpenAdvanced && <button type="button" className="dp-link" onClick={onOpenAdvanced}>管理执行引擎与应用授权</button>}
@@ -405,13 +431,13 @@ export function StaffEditor({ agent, chatHref, lead, member, engines, members, o
             </>
           ) : tab === "tools" && agent ? (
             <>
-              <StaffCapabilities key={agent.id} employee={agent.id} />
-              {canManageProjectTerminal(session) && <SharedLibrary key={"library-" + agent.id} employee={agent.id} hasProject={!!agent.role_path} />}
+              <StaffCapabilities key={agent.id} employee={agent.id} library={canManageProjectTerminal(session) && <SharedLibrary employee={agent.id} hasProject={!!agent.role_path} />} />
               {agent && (member || isLead) && ownsHost && (
                 <section className="dp-cap-section">
+                  <h3>外部账号与授权</h3>
                   <button type="button" className="dp-cap-toggle" aria-expanded={showFeishu}
                     onClick={() => setShowFeishu(!showFeishu)}>
-                    <strong>飞书连接</strong><span>{showFeishu ? "收起" : "管理授权"}</span>
+                    <strong>飞书</strong><span>{showFeishu ? "收起" : "管理授权"}</span>
                   </button>
                   {showFeishu && <FeishuAccess employee={agent.id} name={agent.name} isLead={isLead} members={members} />}
                 </section>

@@ -2,7 +2,7 @@
   color-scheme: inherit;
   --paper: var(--bg-raised);
   --rail: var(--bg-app);
-  --well: var(--bg-surface);
+  --well: light-dark(#f5f7fa, #21252c);
   --sub: var(--ink-muted);
   --blue: var(--accent);
   --action: var(--accent);
@@ -10,7 +10,7 @@
   --selected: color-mix(in srgb, var(--accent) 10%, var(--bg-raised));
   --good: var(--success);
   --waiting: var(--warning);
-  --r: 10px;
+  --r: 14px;
   font: 14px/1.55 -apple-system,BlinkMacSystemFont,"Geist","Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI","Microsoft YaHei",sans-serif;
   color:var(--ink);
   container-type:inline-size;
@@ -133,7 +133,7 @@
 #workbench .dp-roster {display:grid;align-content:start;gap:4px;border:0;border-right:1px solid var(--line);padding:0 12px 16px 0;min-width:0}
 #workbench .dp-person {border:0;padding:9px 10px;border-radius:8px;min-width:0;max-width:100%;background:transparent}
 #workbench .dp-person:hover {background:var(--well)}
-#workbench .dp-person[aria-pressed=true] {background:var(--selected);box-shadow:inset 3px 0 var(--blue)}
+#workbench .dp-person[aria-pressed=true] {background:var(--console-selected,var(--selected));color:var(--ink)}
 #workbench .dp-person>span:last-child {min-width:0}
 #workbench .dp-person :is(strong,small) {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #workbench .dp-record,#workbench .dp-profile {min-width:0}
@@ -196,9 +196,10 @@
 #workbench .dp-timeline>.dp-listrow::before {content:"";position:absolute;left:4px;top:20px;width:8px;height:8px;border-radius:50%;background:var(--blue)}
 #workbench .dp-timeline>.dp-listrow:not(:last-child)::after {content:"";position:absolute;left:7px;top:31px;bottom:-15px;width:1px;background:var(--line)}
 #workbench .dp-timeline a {display:inline-flex;align-items:center;white-space:nowrap}
-#workbench .dp-host-summary {display:grid;gap:6px;margin:22px 0 26px}
+#workbench .dp-host-summary {display:grid;gap:8px;margin:22px 0;padding:20px clamp(16px,2cqw,28px);border-radius:var(--r);background:var(--well)}
 #workbench .dp-host-summary strong {font-size:20px;overflow-wrap:anywhere}
-#workbench .dp-inventory {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:clamp(20px,4cqw,55px)}
+#workbench .dp-inventory {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:clamp(14px,2cqw,26px);align-items:start}
+#workbench .dp-inventory>section {min-width:0;border:1px solid var(--line);border-radius:var(--r);padding:clamp(14px,2cqw,22px)}
 #workbench .dp-inventory h3 {padding-bottom:9px;border-bottom:1px solid var(--line)}
 #workbench .dp-inventory .dp-listrow small {overflow-wrap:anywhere}
 
@@ -248,7 +249,7 @@
 #workbench .dp-org-tree ul>li:last-child::before {height:21px}
 #workbench .dp-org-tree ul>li::after {content:"";position:absolute;left:0;top:21px;width:15px;border-top:1px solid var(--line)}
 
-#workbench .dp-workspace-policy {display:grid;gap:12px;min-width:0;border:1px solid var(--line);border-radius:12px;padding:14px}
+#workbench .dp-workspace-policy {display:grid;gap:16px;min-width:0;border:1px solid var(--line);border-radius:var(--r);padding:clamp(14px,2cqw,22px);background:var(--well)}
 #workbench .dp-workspace-policy > label {padding-top:12px;border-top:1px solid var(--line)}
 #workbench .dp-workspace-policy > label select {width:auto;max-width:100%}
 #workbench .dp-cap-section{border:1px solid var(--line);border-radius:14px;padding:16px 18px;min-width:0}
@@ -268,3 +269,12 @@
 #workbench .dp-history-reset .dp-error {color:var(--danger)}
 #workbench .dp-history-confirm {border:1px solid var(--line);border-radius:12px;padding:14px}
 #workbench .dp-button.danger {color:var(--danger);border-color:currentColor}
+#workbench .dp-button {border-radius:20px;padding-inline:15px}
+#workbench .dp-profiletabs {gap:clamp(12px,2cqw,24px)}
+#workbench .dp-profiletabs button[aria-pressed=true] {color:var(--blue);font-weight:650}
+#workbench .dp-cap-section {background:var(--paper);padding:clamp(14px,2cqw,22px)}
+#workbench input[type=checkbox] {accent-color:var(--action)}
+#workbench :is(.dp-select,.dp-input,.dp-textarea):focus-visible {background:var(--paper)}
+@media (min-width:721px) {
+  .opc-workspace-nav > :is(a,button):focus-visible {outline:2px solid var(--focus);outline-offset:2px}
+}

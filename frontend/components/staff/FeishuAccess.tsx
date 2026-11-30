@@ -112,16 +112,14 @@ export function FeishuAccess({ employee, name, isLead, members }: {
   const assigned = contacts.filter(([,source]) => assignedContact(source, employee, isLead));
   const orphaned = isLead ? contacts.filter(([,source]) => source.agent_id !== null && !members.includes(source.agent_id)) : [];
   return (
-    <section className="dp-feishu" aria-labelledby="feishu-access">
-      <h3 id="feishu-access">{name}的飞书能力</h3>
+    <section className="dp-feishu" aria-label={name + "的飞书设置"}>
       <p>在和管家的私聊中发起查阅或整理。{isLead ? "管家可查阅你已登记的联系人。" : "点名这位员工整理时，只能使用分配给该岗位的联系人。"}</p>
       <fieldset disabled={busy} className="dp-fields">
-        <legend>老板的飞书账号</legend>
-        {auth ? <p>当前应用：{name}。{auth.actions.history ? "已授权读取私聊。" : "读取私聊待授权。"}{auth.actions.doc ? "已授权文档读写。" : "文档读写待授权。"}</p>
-          : <p role="status">{authError ? "暂时无法读取飞书授权状态。" : "正在读取飞书授权状态…"}</p>}
+        <legend>账号授权 · {name}</legend>
+        {!auth && <p role="status">{authError ? "暂时无法读取飞书授权状态。" : "正在读取飞书授权状态…"}</p>}
         {auth && <div className="dp-actions">
-          <button className="dp-button" onClick={() => void run(() => connect("history"))}>授权读取私聊</button>
-          <button className="dp-button" onClick={() => void run(() => connect("doc"))}>授权文档读写</button>
+          <button className="dp-button" onClick={() => void run(() => connect("history"))}>{auth.actions.history ? "重新授权读取私聊" : "授权读取私聊"}</button>
+          <button className="dp-button" onClick={() => void run(() => connect("doc"))}>{auth.actions.doc ? "重新授权文档读写" : "授权文档读写"}</button>
           {!isLead && (auth.actions.wiki ? <span>已授权识别知识库链接</span> :
             <button className="dp-button" onClick={() => void run(() => connect("wiki"))}>授权识别知识库链接</button>)}
           {!isLead && (auth.actions.folder ? <span>已授权核对目标文件夹</span> :
@@ -151,7 +149,7 @@ export function FeishuAccess({ employee, name, isLead, members }: {
         </details>
       </fieldset>
       <fieldset disabled={busy || !access} className="dp-fields">
-        <legend>允许查阅的单聊</legend>
+        <legend>可查阅的联系人</legend>
         {assigned.map(([name, source]) =>
           <div className="dp-listrow" key={name}><strong>{name}</strong>
             <div className="dp-actions">
@@ -168,6 +166,9 @@ export function FeishuAccess({ employee, name, isLead, members }: {
         {orphaned.length > 0 && <details><summary>经办人已离开团队的联系人</summary>
           {orphaned.map(([alias]) => <div key={alias}>{alias} <button className="dp-link" onClick={() => void run(() => remove(alias))}>移除</button></div>)}
         </details>}
+      </fieldset>
+      <fieldset disabled={busy || !access} className="dp-fields">
+        <legend>私聊内容的模型授权</legend>
         {isLead && <label className="dp-check">
           <input type="checkbox" checked={pendingAnalysis ?? access?.allow_codex_summary ?? false} onChange={e => {
             const enabled = e.target.checked;
@@ -182,7 +183,7 @@ export function FeishuAccess({ employee, name, isLead, members }: {
           允许已绑定联系人经办人在我要求时将摘录发送至 OpenAI Codex（共享设置）
         </label>}
         {!isLead && access && <fieldset disabled={busy} className="dp-fields">
-          <legend>可整理指定私聊的模型供应商</legend>
+          <legend>允许接收聊天摘录的服务商</legend>
           {(["openai","deepseek","anthropic","google"] as const).map(vendor => {
             const selected = access.employee_summary_vendors?.[String(employee)] ?? (access.allow_codex_summary ? ["openai"] : []);
             return <label className="dp-check" key={vendor}>
@@ -200,7 +201,7 @@ export function FeishuAccess({ employee, name, isLead, members }: {
         </fieldset>}
       </fieldset>
       {isLead && <fieldset disabled={busy || !access} className="dp-fields">
-        <legend>新建飞书文档</legend>
+        <legend>文档写入位置</legend>
         <label>云盘文件夹链接<input value={folder} onChange={e => setFolder(e.target.value)} placeholder="粘贴你有编辑权限的飞书文件夹链接" /></label>
         <div className="dp-actions"><button className="dp-button" onClick={() => void run(saveFolder)}>保存文件夹</button><small>清空后保存可关闭写入。</small></div>
       </fieldset>}

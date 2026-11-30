@@ -1,4 +1,6 @@
 .opc-workspace {
+  --console-rail: light-dark(#f3f6fa, #191d24);
+  --console-selected: light-dark(#dce9ff, #273952);
   display: grid;
   grid-template-columns: clamp(8.5rem, 12vw, 11rem) minmax(0, 1fr);
   height: 100dvh; overflow: hidden;
@@ -6,7 +8,7 @@
 }
 .opc-workspace-nav {
   display: flex; flex-direction: column; gap: 4px; padding: 22px 10px 12px;
-  background: var(--bg-app); border-right: 1px solid var(--line);
+  background: var(--console-rail); border-right: 1px solid var(--line);
 }
 .opc-workspace-brand {
   display: flex; align-items: center; gap: 9px; margin: 0 7px 24px;
@@ -15,12 +17,12 @@
 .opc-workspace-brand svg { color: var(--accent); }
 .opc-workspace-nav > :is(a,button) {
   display: flex; align-items: center; gap: 10px; min-height: 40px;
-  padding: 6px 11px; border-radius: 9px;
+  padding: 6px 13px; border-radius: 22px;
   color: var(--ink-muted); text-decoration: none; font-size: 14px; font-weight: 500;
 }
 .opc-workspace-nav > :is(a,button):hover { color: var(--ink); background: var(--bg-hover); }
 .opc-workspace-nav > [aria-current="page"] {
-  color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, var(--bg-app));
+  color: light-dark(#174678, #c4ddff); background: var(--console-selected); font-weight: 650;
 }
 .opc-workspace-more { margin-top: auto; }
 .opc-workspace-content { min-width: 0; min-height: 0; overflow: auto; overscroll-behavior: contain; }

@@ -131,6 +131,8 @@ async def test_workstation_network_requires_explicit_owner_opt_in(sessions, owne
     role_workspace.initialize(project, "gpt-fake", "Work within this project.")
     async with sessions() as db:
         agent = await agent_store.create_agent(db, owner_id=owner, name="Reader", provider="codex", model="gpt-fake")
+        from app.team import service
+        await service.set_lead(db, owner, agent.id)
         agent.role_path = str(project)
         await db.commit()
     app = app_for(rt)
@@ -155,8 +157,9 @@ async def test_workstation_network_requires_explicit_owner_opt_in(sessions, owne
         assert (await client.put(endpoint, json={"enabled": True, "read_folders":[str(tmp_path)]})).status_code == 422
         assert (await client.put(endpoint, json={"enabled": True, "native": True})).json()["native"] is True
         assert (await client.get(endpoint)).json()["native"] is True
+        assert next(a for a in (await get_team(rt))["agents"] if a["id"] == agent.id)["project_terminal_native"]
         assert (await client.put(endpoint, json={"enabled": False, "native": True})).status_code == 422
         monkeypatch.setattr(settings, "STEWARD_STRICT_OWNER", "another-owner")
-        assert (await client.put(endpoint, json={"enabled": True, "native": True})).status_code == 422
+        assert (await client.put(endpoint, json={"enabled": True, "native": True})).status_code == 409
         monkeypatch.setattr(settings, "STEWARD_STRICT_OWNER", owner)
     assert (await get_team(rt))["local_workstation"]

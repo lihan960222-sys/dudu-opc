@@ -206,6 +206,7 @@ class TurnContext:
     feature_workspace: str | None = None
     consult_only: bool = False
     steward_deepseek: bool = False
+    native_lead: bool = False
     model_vendor: str | None = None
     project_runtime: object | None = None
     # Only the native Codex adapter can bind approvals to live project MCP calls.

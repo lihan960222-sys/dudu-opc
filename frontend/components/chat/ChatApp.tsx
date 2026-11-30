@@ -5,7 +5,7 @@ import { RefreshCw, X } from "lucide-react";
 import { useVersionUpdate } from "@/lib/use-version-update";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { directoryMode, directoryModes } from "@/lib/directory-mode";
+import { directoryMode, directoryModes, nativeDirectoryMode } from "@/lib/directory-mode";
 import { api, ApiError, isLaunchTokenMissing, type Agent, type Engine, type LocalStatus, type NotificationPreferences, type Thread } from "@/lib/api";
 import { notifyApprovalNeeded, notifyTurnCompletion } from "@/lib/desktop-notifications";
 import { activeAgents, chatModelLabel, modelChoice } from "@/lib/agents";
@@ -529,6 +529,8 @@ export function ChatApp({ unified = false, foreground = true, onEmployeeChange, 
 
   const thread = (openedThread?.id === threadId ? openedThread : null) ?? threads?.find((t) => t.id === threadId) ?? null;
   const threadAgent = thread?.agent_id != null ? (agents?.find((a) => a.id === thread.agent_id) ?? null) : null;
+  const workDirectoryMode = teamState?.agents.find(member => member.id === threadAgent?.id)?.project_terminal_native
+    ? nativeDirectoryMode : directoryModes[directoryMode(threadAgent?.approval_mode)];
   // The computer this conversation's tools run in; older backends send none.
   const threadComputer = thread?.computer ?? threadAgent?.computer ?? null;
   const [liveComputer, setLiveComputer] = useState<{ id: number; state: string } | null>(null);
@@ -1166,8 +1168,8 @@ export function ChatApp({ unified = false, foreground = true, onEmployeeChange, 
       approvalMode={
         ready && gate.phase === "ready" && (gate.status.tools_enabled || threadComputer) && threadId !== null
           ? {
-              label: unified && threadAgent ? directoryModes[directoryMode(threadAgent.approval_mode)].label : t(`workspace.${threadAgent?.approval_mode ?? "ask"}`),
-              hint: unified && threadAgent ? directoryModes[directoryMode(threadAgent.approval_mode)].help : t("workspace.approvalHint"),
+              label: unified && threadAgent ? workDirectoryMode.label : t(`workspace.${threadAgent?.approval_mode ?? "ask"}`),
+              hint: unified && threadAgent ? workDirectoryMode.help : t("workspace.approvalHint"),
             }
           : undefined
       }

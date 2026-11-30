@@ -62,12 +62,13 @@ class ProjectTerminalSetting(BaseModel):
 
 
 async def _terminal_employee(db, owner, agent_id, *, lock=False):
+    from app.services import employee_runtime
     team = await team_service.team_for(db, owner, lock=lock)
     query = select(Agent).where(Agent.id == agent_id, Agent.owner_id == owner, Agent.archived_at.is_(None))
     agent = await db.scalar(query.with_for_update() if lock else query)
     if not agent:
         raise HTTPException(404, "未找到这名员工。")
-    if team and team.lead_agent_id == agent.id:
+    if team and team.lead_agent_id == agent.id and not employee_runtime.native_allowed(owner):
         raise HTTPException(409, "项目终端用于受派工的专业员工。")
     return agent
 
@@ -112,13 +113,13 @@ async def set_project_terminal(agent_id: int, choice: ProjectTerminalSetting, rt
                 current.outbound_network if choice.outbound_network is None else choice.outbound_network)
             if updated != updated.effective(rt.owner_id):
                 raise HTTPException(422, "本地查阅范围由员工目录权限管理。")
-            if current != updated:
+            if current != updated or requested_native != current_native:
                 job = await db.scalar(select(AgentJob.id).where(AgentJob.owner_id == rt.owner_id,
                     AgentJob.assignee_agent_id == agent_id, AgentJob.kind == "job", AgentJob.mode == "work",
                     AgentJob.task_id.is_not(None), AgentJob.status.in_((*LIVE, "dispatched"))).limit(1))
                 turn = await db.scalar(select(Turn.id).join(Thread, Thread.id == Turn.thread_id).where(
                     Thread.owner_id == rt.owner_id, Thread.agent_id == agent_id,
-                    Thread.kind == "feature", Turn.status == "running").limit(1))
+                    Turn.status == "running").limit(1))
                 if job or turn:
                     raise HTTPException(409, "这名员工还有项目工单在办理。请等工单结束或先停止任务，再切换项目终端。")
             if choice.enabled:
