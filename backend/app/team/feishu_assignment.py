@@ -93,8 +93,7 @@ async def resolve(db, owner, lead, thread, turn, employee, *, delivery=None, ori
         return [url for url in urls(text) if document_url(url, wiki=True)]
     return {"app":cfg["steward"]["app_id"], "event":f"employee-{turn}-{employee}",
             "employee":employee, "owner_turn_id":turn, "original":original, "contact":contact, "action":"workspace",
-            "document_urls":owner_documents(original) or owner_documents(quoted_owner),
-            "read_only":delivery in ("read", "read_document")}
+            "document_urls":owner_documents(original) or owner_documents(quoted_owner)}
 
 
 async def recorded_assignment(db, job_id):

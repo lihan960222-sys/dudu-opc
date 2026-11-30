@@ -6,6 +6,25 @@ import pytest
 from app.team import feishu_tools_bridge as bridge, mcp_server, policy
 
 
+@pytest.mark.parametrize("delivery", ["read", "read_document"])
+async def test_steward_read_hint_preserves_employee_document_tools(monkeypatch, delivery):
+    from app.team import feishu_assignment
+    cfg = {"owner_id":"owner", "steward":{"agent_id":1,"app_id":"lead"},
+           "roles":{"worker":{"agent_id":4,"app_id":"worker","feishu_documents":True}}}
+    monkeypatch.setattr(feishu_assignment, "configuration", lambda:cfg)
+    monkeypatch.setattr(bridge.workspace_access, "settings_for", lambda _: {"history_sources":{}})
+    monkeypatch.setattr(bridge.owner_oauth, "employee_config", lambda *_:
+                        {"_employee_oauth":True,"steward":{"app_id":"worker"}})
+    monkeypatch.setattr(bridge.owner_oauth, "status", lambda _: {"actions":{"doc":True,"folder":True}})
+    monkeypatch.setattr(bridge.document_access, "employee_destination", lambda *_: {})
+    db = AsyncMock()
+    db.scalar.return_value = None
+    proof = await feishu_assignment.resolve(db, "owner", 1, 2, 3, 4,
+                                            delivery=delivery, original="检查这份文档")
+    _, tools = bridge.configured(cfg, 4, proof)
+    assert {"feishu_read_document","feishu_create_document","feishu_edit_document"} <= set(tools)
+
+
 def test_catalog_requires_job_actions_and_employee_oauth(monkeypatch,tmp_path):
     cfg = {"steward":{"agent_id":1}}
     pin = {"employee":4,"contact":"李晗","action":"employee"}
