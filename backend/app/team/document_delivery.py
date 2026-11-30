@@ -313,6 +313,16 @@ async def owner_report(db, root, draft, *, extra_errors=None):
                 failed |= child.outcome == "missing_delivery"
                 continue
         receipt=await evidence(db,child,tool,pin=pin) if tool else None
+        if child.status == "cancelled" and child.outcome == "stopped":
+            needs_receipt_text = True
+            label = name + (f"（工单 #{child.task_id}）" if child.task_id else "")
+            lines.append(f"{label}这一轮已停止。")
+            if receipt and receipt.attempted and not receipt.result:
+                failed = True
+                lines.append(receipt.error)
+            elif receipt and receipt.result and tool in WRITES:
+                lines.append("此前已取得的飞书操作回执如下。"+verified_line(child,name,receipt))
+            continue
         if child.status!="completed":
             failed=True
             detail=receipt.error if receipt and not receipt.result else ""
