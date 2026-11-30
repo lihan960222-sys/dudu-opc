@@ -97,6 +97,19 @@ async def test_employee_starts_with_saved_dispatch_and_pre_write_file_baseline(s
         receipt = await describe(db, owner, job.root_id)
         assert render(saved) in receipt[0]["text"]
         row = await db.get(AgentJob, job.id)
+        from app.db.models import Turn
+        from app.team import progress_review, work_verification
+        worker_turn = await db.get(Turn, row.assignee_turn_id)
+        await thread_store.finish_turn(db, worker_turn.id, worker_turn.owner_token,
+                                       status="succeeded", result="Wrote C03 result")
+        await db.refresh(worker_turn)
+        verdict = await work_verification.assess(db, row, worker_turn, saved["check"])
+        assert verdict["state"] == "files_verified"
+        db.add(AgentJobEvent(job_id=row.id,kind="completion_evidence",
+                            detail={**verdict,"turn_id":worker_turn.id}))
+        await db.flush()
+        _, artifacts = await progress_review.observations(db, row, worker_turn.id)
+        assert list(artifacts.values()) == [verdict["evidence"][0]["sha256"]]
         row.answer = "后续补充：核对 C03。"
         revised = await content(db, row)
         assert revised.detail["messages"] == saved["messages"]

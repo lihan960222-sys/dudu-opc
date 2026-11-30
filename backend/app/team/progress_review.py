@@ -56,6 +56,15 @@ async def observations(db, job, turn_id):
                 facts.add(_digest(output))
             if command.get("inspection"):
                 facts.add(_digest(command["inspection"]))
+    completions = await db.scalars(select(AgentJobEvent.detail).where(
+        AgentJobEvent.job_id == job.id, AgentJobEvent.kind == "completion_evidence",
+        AgentJobEvent.detail["turn_id"].as_integer() == turn_id))
+    for completion in completions:
+        for receipt in completion.get("evidence", []):
+            if receipt.get("operation") == "host_readback" and receipt.get("sha256"):
+                key = _digest([receipt.get("root"), receipt.get("scope"), receipt.get("path")])
+                artifacts[key] = receipt["sha256"]
+                facts.add(_digest([key, receipt["sha256"]]))
     deliveries = await db.scalars(select(AgentJobEvent.detail).where(
         AgentJobEvent.job_id == job.id, AgentJobEvent.kind == "feishu_delivered",
         AgentJobEvent.detail["turn_id"].as_integer() == turn_id).order_by(AgentJobEvent.id))
