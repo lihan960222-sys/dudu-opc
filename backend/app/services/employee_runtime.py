@@ -732,6 +732,14 @@ class ProjectRuntime:
         if self.writable:
             config[f"permissions.{self.check_permission_name}.filesystem"] = self._filesystem(check=True)
             config[f"permissions.{self.check_permission_name}.network.enabled"] = "false"
+        # Windows bounds argv, not the policy stored in this employee's private home.
+        from app.services.employee_permission_config import PermissionConfigError, store_filesystems
+        filesystems = {key[len("permissions."):-len(".filesystem")]: config.pop(key)
+                       for key in list(config) if key.startswith("permissions.") and key.endswith(".filesystem")}
+        try:
+            store_filesystems(_private_directory(self.profile), filesystems)
+        except PermissionConfigError as exc:
+            raise BoundaryUnavailable(str(exc)) from exc
         return [part for key, value in config.items() for part in ("-c", f"{key}={value}")]
 
     def sandbox_command(self, exe: Path, argv: list[str]) -> list[str]:

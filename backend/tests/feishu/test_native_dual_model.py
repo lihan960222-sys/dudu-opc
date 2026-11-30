@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from pathlib import Path
 import shutil
 import sqlite3
+import subprocess
 import threading
 import time
 import traceback
@@ -111,8 +112,27 @@ async def test_feishu_deepseek_lead_delegates_to_gpt_and_receives_report(tmp_pat
     async def observed_spawn(cls,args,**kwargs):
         executable=Path(args[0])
         cwd=Path(kwargs['cwd'])
+        def utf16_length(value):
+            return len(value.encode('utf-16-le'))//2
+        env=kwargs.get('env')
+        if env is None:
+            from app.services.local_claude_runner import child_env
+            env=child_env()
+        arguments=[{'index':index,'chars':len(arg),'utf16_units':utf16_length(arg),
+                    **({'config_key':arg.split('=',1)[0]} if index>0 and args[index-1]=='-c' else {})}
+                   for index,arg in enumerate(args)]
+        environment=[{'name':name,'value_chars':len(value),'value_utf16_units':utf16_length(value)}
+                     for name,value in env.items()]
         entry={'executable':str(executable),'executable_exists':executable.is_file(),
                'cwd':str(cwd),'cwd_exists':cwd.is_dir(),
+               'executable_chars':len(str(executable)),'cwd_chars':len(str(cwd)),
+               'command_line_chars':len(subprocess.list2cmdline(args)),
+               'command_line_utf16_units':utf16_length(subprocess.list2cmdline(args)),
+               'arguments':arguments,
+               'environment_utf16_units':1+sum(utf16_length(name)+1+utf16_length(value)+1
+                                                for name,value in env.items()),
+               'environment_entries':len(env),
+               'longest_environment_entries':sorted(environment,key=lambda row:row['value_utf16_units'],reverse=True)[:5],
                'employee_project':bool(kwargs.get('employee_project')),
                'sandbox':bool(kwargs.get('sandbox')),'status':'starting'}
         if len(process_starts)<16:
