@@ -11,7 +11,7 @@ import { collaboration, type TeamState } from "@/lib/collaboration";
 import { SharedLibrary } from "./SharedLibrary";
 import { StaffCapabilities } from "./StaffCapabilities";
 import { StaffModelFields } from "./ProfileControls";
-import { canManageProjectTerminal, directoryMode, directoryModes, nativeDirectoryMode, staffDirectoryMode } from "@/lib/directory-mode";
+import { canManageProjectTerminal } from "@/lib/directory-mode";
 import { TeamWorkspaceAccess } from "./TeamWorkspaceAccess";
 import { DeepSeekKey } from "./DeepSeekKey";
 import { EmployeeOpenAI } from "./EmployeeOpenAI";
@@ -83,8 +83,8 @@ export function StaffEditor({ agent, chatHref, lead, member, engines, members, o
   }, [needsTerminal, agent?.id]);
   const native = standaloneTerminal?.native ?? teamTerminal?.project_terminal_native;
   const terminalEnabled = standaloneTerminal?.enabled ?? teamTerminal?.project_terminal_enabled;
-  const [selectedMode, setSelectedMode] = useState<ReturnType<typeof directoryMode> | "native" | null>(null);
-  const approvalMode = selectedMode ?? staffDirectoryMode(agent?.approval_mode, native);
+  const [selectedMode, setSelectedMode] = useState<"plan" | "native" | null>(null);
+  const approvalMode = selectedMode ?? (agent?.approval_mode === "plan" ? "plan" : "native");
   const [confirm,setConfirm] = useState<ProfileTeamAction | null>(null);
   const [teamError,setTeamError] = useState("");
   const [path, setPath] = useState(
@@ -168,7 +168,7 @@ export function StaffEditor({ agent, chatHref, lead, member, engines, members, o
         name: name.trim(),
         title: title.trim() || null,
         description: summary.trim() || null,
-        ...profile, ...(ownsHost ? { approval_mode: approvalMode === "native" ? "accept_edits" : approvalMode } : {}),
+        ...profile, ...(ownsHost ? { approval_mode: (approvalMode === "native" ? "accept_edits" : approvalMode) as "accept_edits" | "plan" | "ask" } : {}),
         ...(ownsHost && delegateWrites !== (agent?.delegate_project_writes ?? false)
           ? { delegate_project_writes: delegateWrites } : {}),
         ...(ownsHost && !workstation && !isLead && !makeLead && teamFiles !== (agent?.team_workspaces_readable ?? false)
@@ -238,11 +238,11 @@ export function StaffEditor({ agent, chatHref, lead, member, engines, members, o
           method: "PATCH", body: JSON.stringify({ can_staff_team: canStaff }),
         });
       }
-      if (selectedMode && canSetNative && (selectedMode === "native") !== !!native) {
+      if (selectedMode && canSetNative) {
         step = "保存执行权限";
         await request(`/staff/${employee.id}/project-terminal`, {
           method: "PUT",
-          body: JSON.stringify({ enabled: selectedMode === "native" || !!terminalEnabled, native: selectedMode === "native" }),
+          body: JSON.stringify({ enabled: true, native: selectedMode === "native" }),
         });
       }
       if (avatar) {
@@ -265,12 +265,14 @@ export function StaffEditor({ agent, chatHref, lead, member, engines, members, o
                 {ownsHost && <label className="dp-field">
                   <span>工作目录权限</span>
                   <select className="dp-input" value={needsTerminal && native == null ? "" : approvalMode} disabled={busy || (needsTerminal && native == null)}
-                    onChange={e => setSelectedMode(e.target.value === "native" ? "native" : directoryMode(e.target.value))}>
+                    onChange={e => setSelectedMode(e.target.value === "native" ? "native" : "plan")}>
                     {needsTerminal && native == null && <option value="">{terminalError || "正在读取权限…"}</option>}
-                    {Object.entries(directoryModes).map(([value, mode]) => <option key={value} value={value}>{mode.label}</option>)}
-                    {(canSetNative || approvalMode === "native") && <option value="native" disabled={!canSetNative}>{nativeDirectoryMode.label}</option>}
+                    <option value="plan">只读</option>
+                    {(canSetNative || approvalMode === "native") && <option value="native" disabled={!canSetNative}>可编辑（原生环境）</option>}
                   </select>
-                  <small>{approvalMode === "native" ? nativeDirectoryMode.help : workstation ? (approvalMode === "plan" ? "本轮可以查阅资料，在临时目录处理文件。项目目录保持只读。" : approvalMode === "ask" ? "员工可查阅资料和新建文件。修改已有文件或执行可能改写项目的命令前需要确认。" : "员工可在自己的目录新建和编辑文件。删除文件和可能改写项目的命令需要确认。") : directoryModes[approvalMode].help}</small>
+                  <small>{approvalMode === "native"
+                    ? "可编辑：员工以你本人身份执行命令，可读写工作目录外的文件并直接联网。危险动作（外发、删除、凭据）仍会先问你。"
+                    : "只读：员工只能查看资料和自己的目录，不能改文件、不能执行命令。"}</small>
                 </label>}
                 {ownsHost && !isLead && !makeLead && (
                   <TeamWorkspaceAccess workstation={workstation} value={teamFiles} onChange={setTeamFiles} disabled={busy} />
