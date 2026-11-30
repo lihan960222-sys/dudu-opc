@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+import tomllib
 
 import pytest
 
@@ -46,12 +47,22 @@ def test_only_declared_script_with_unchanged_contents_and_epoch_can_run(tmp_path
 def test_private_check_uses_narrower_named_read_only_permissions(tmp_path):
     project,_,_=setup_check(tmp_path)
     options=project.cli_options()
-    key=f"permissions.{project.check_permission_name}."
-    fs=next(text for text in options if text.startswith(key+"filesystem="))
-    assert '"write"' not in fs and str(project.root).replace("\\","\\\\") in fs
-    assert str(project.readable_roots[0]).replace("\\","\\\\") not in fs
-    assert key+"network.enabled=false" in options
-    assert f'default_permissions="{project.permission_name}"' in options
+    with (project.profile / "config.toml").open("rb") as stream:
+        profiles=tomllib.load(stream)["permissions"]
+    # Filesystems live in the private config; CLI overrides still select the
+    # active profile and its network policy, and take precedence over that file.
+    overrides=tomllib.loads("\n".join(options[1::2]))
+    for name,fields in overrides.get("permissions",{}).items():
+        profiles.setdefault(name,{}).update(fields)
+    private=profiles[project.check_permission_name]
+    fs=private["filesystem"]
+    assert "write" not in fs.values() and fs[str(project.root)] == "read"
+    assert fs[":root"] == "deny" and str(project.readable_roots[0]) not in fs
+    assert private["network"]["enabled"] is False
+    assert overrides["default_permissions"] == project.permission_name
+    normal=profiles[project.permission_name]["filesystem"]
+    assert normal[str(project.root)] == "write"
+    assert normal[str(project.readable_roots[0])] == "read"
 
 
 @pytest.mark.parametrize("value",["cmd.exe /d /c verify.cmd && whoami","cmd.exe /d /c ..\\verify.cmd",
