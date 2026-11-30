@@ -64,6 +64,9 @@ async def test_nested_writes_need_a_current_owner_grant(sessions, owner):
 @pytest.mark.parametrize("decision", ["allow", "deny", "escalate"])
 @pytest.mark.asyncio
 async def test_exact_write_is_reviewed_by_assigning_steward(sessions, owner, cleanup_jobs, tmp_path, monkeypatch, decision):
+    from app.services import employee_runtime
+    # Exercise the legacy feature-files write, not a native engine session.
+    monkeypatch.setattr(employee_runtime, "native_enabled", lambda *_: False)
     monkeypatch.setattr(settings,"STEWARD_STRICT_OWNER",owner)
     async with sessions() as db:
         lead = await agent_store.create_agent(db, owner_id=owner, name="Lead", provider="codex", make_lead=True)

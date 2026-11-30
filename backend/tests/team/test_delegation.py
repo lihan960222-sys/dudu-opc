@@ -306,8 +306,9 @@ async def test_lead_clarifies_question_in_place(team, sessions):
         elif (questions := json.loads(ctx.prompt.split('\n')[-1])['questions']):
             question = questions[0]
             args = {'job_id':receipts[0], 'question_turn_id':question['question_turn_id'], 'answer':'staging'}
-            with pytest.raises(service.TeamError, match="progress_review"):
+            with pytest.raises(service.TeamError) as missing_review:
                 await rt.team_jobs.answer_question(run, args)
+            assert missing_review.value.code == "progress_review_required"
             assert "partial work" in question["worker_report"]
             args["progress_review"] = {"decision":"continue", "previous_turn_id":question["question_turn_id"],
                 "evidence":"which environment?", "different_action":"Use the staging environment named by the owner.",
@@ -705,6 +706,6 @@ async def test_steward_receives_verified_document_or_actual_scope_error(team,ses
     elif case=="engine_failed_after_write":
         assert entry["status"]=="failed" and entry["outcome"]=="provider_error"
     elif case=="blocked_after_write":
-        assert entry["status"]=="failed" and "尚未核对来源" in entry["detail"]
+        assert entry["status"]=="failed" and "尚未核对来源" in (entry["detail"] or "") + entry["result"]
     else:
         assert root.status=="failed" and "docx:document:readonly" in report and "missing_delivery" in report

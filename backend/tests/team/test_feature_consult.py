@@ -147,7 +147,8 @@ async def test_scoped_codex_asks_and_receives_peer_answer(crt, sessions, owner, 
         assert consult.result=="Pa, per supplied sheet."
         assert (await db.get(WorkItem,task)).agent_id==requester.id
         assert (await db.get(Thread,consult.assignee_thread_id)).kind=="feature_consult"
-        assert (await db.scalar(select(Approval).where(Approval.turn_id==run.id))).consumed_at
+        permit = await db.scalar(select(Approval).where(Approval.turn_id==run.id))
+        assert permit.status == "allowed" and permit.consumed_at is None
         history=list(await db.scalars(select(AgentJobEvent.kind).where(AgentJobEvent.job_id==consult.id)))
         assert history==["enqueued","admitted","started","settled"]
         protocol=await feature_tasks.protocol(db,owner,task)

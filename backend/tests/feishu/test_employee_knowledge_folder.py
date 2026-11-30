@@ -204,7 +204,7 @@ async def test_normal_employee_publish_requires_full_cloud_readback(employee,pro
     submit=cloud["submit"]
     topics={"topics":[{"title":"合成主题","summary":"合成摘要","sources":["m1","m2"]}]}
     assert (await submit("feishu_read_history",{}))["source_complete"]
-    with pytest.raises(ValueError,match="没有授权"):
+    with pytest.raises(ValueError,match="只读"):
         await submit("feishu_publish_knowledge",topics,read_only=True)
     if problem:
         cloud[problem]=True
