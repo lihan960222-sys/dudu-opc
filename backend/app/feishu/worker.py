@@ -484,6 +484,8 @@ class Worker:
                 if not self.db.execute("update outbox set state='verify' where id=? and state='pending'",(row['id'],)).rowcount:
                     continue
             try:
+                if not approvals.notice_still_needed(self, row):
+                    continue
                 remote = self.pub.deliver(row)
             except Exception as exc:
                 with self.db:

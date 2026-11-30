@@ -371,7 +371,48 @@ async def collect_team_requests(worker):
                         execution["source_message"] = origin[0]
             from .task_label import task_label
             reference = await task_label(db, job)
+            # The first pending snapshot can race an automatic decision. A fresh
+            # session also avoids retaining that snapshot across intervening awaits.
+            async with session.AsyncSessionLocal() as latest:
+                current = (await latest.execute(select(Approval.status, Turn.status.label("turn_status"))
+                    .join(Turn, Turn.id == Approval.turn_id).where(Approval.id == approval.id,
+                        Approval.turn_id == approval.turn_id, Approval.thread_id == approval.thread_id))).one_or_none()
+            if (not current or (not item["retired"] and (current.status != "pending" or current.turn_status != "running"))
+                    or item["retired"] and current.status not in ("expired", "cancelled")):
+                continue
             queue_notice(worker.db, execution, job.task_id, item, f"{agent.name} · {reference}")
+
+
+def notice_still_needed(worker, outgoing):
+    """Recheck a durable notice just before delivery, including after restart.
+
+    Unknown state must use the existing retry path, never become an owner question
+    or silently discard one. Explicit retired-request review cards remain distinct.
+    """
+    binding = worker.db.execute("select * from approval_dm where outgoing=?", (outgoing["id"],)).fetchone()
+    if not binding:
+        return True
+    try:
+        response = worker.api.get(f"threads/{binding['thread']}/approvals", timeout=5)
+        response.raise_for_status()
+        entries = response.json()
+        if not isinstance(entries, list):
+            raise ValueError("Unconfirmed approval list")
+        status = next((entry.get("status") for entry in entries if isinstance(entry, dict)
+                       and entry.get("id") == binding["approval"] and entry.get("turn_id") == binding["turn"]), None)
+        if status not in ("pending", "allowed", "denied", "expired", "cancelled"):
+            raise ValueError("Unconfirmed approval status")
+    except (httpx.HTTPError, ValueError, TypeError, KeyError) as exc:
+        # Worker.flush already retries connection failures with the same send UUID.
+        raise httpx.ConnectError("Approval notice status could not be confirmed") from exc
+    retired_review = bool(json.loads(outgoing["body"]).get("review_only"))
+    if (not retired_review and status == "pending") or (retired_review and status in ("expired", "cancelled")):
+        return True
+    with worker.db:
+        worker.db.execute("update outbox set state='superseded' where id=? and state='verify'", (outgoing["id"],))
+        worker.db.execute("update approval_dm set state=? where outgoing=?",
+                          ("answered" if status in ("allowed", "denied") else "expired", outgoing["id"]))
+    return False
 
 
 def delivered(db, outgoing, steward):
