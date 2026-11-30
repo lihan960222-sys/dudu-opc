@@ -447,11 +447,19 @@ class Worker:
                     if not job or job.owner_id != self.cfg.get("owner_id") or not await assignment_current(db,job,lock=True):
                         valid = False
                         break
+                body = json.loads(self.db.execute("select body from outbox where id=?",(outgoing,)).fetchone()[0])
+                owner_question = body.get("owner_question")
+                if valid and owner_question:
+                    from .lead_chat import owner_question_current
+                    valid = await owner_question_current(db, self.cfg.get("owner_id"), owner_question)
                 if valid:
                     self.flush(cleanup=False, assignment_id=outgoing)
                 else:
                     with self.db:
                         self.db.execute("update outbox set state='superseded' where id=? and state='pending'",(outgoing,))
+                        if owner_question:
+                            self.db.execute("update direct_team_reports set question=null where job=? and question=?",
+                                            (owner_question["root_id"],owner_question["key"]))
                         # A reassignment can land after a mixed report was queued.
                         # Rebuild that report on the next tick for its still-current
                         # siblings; all-withdrawn roots are closed without sending.
