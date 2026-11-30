@@ -68,8 +68,10 @@ async def test_managed_edit_mode_confines_automatic_approval(tmp_path):
     run = Mock()
     run.ctx = SimpleNamespace(consult_only=False, peer_workspaces={"owner":"me","employee":2,"database":str(database)})
     run.workspace, run.feature, run.computer, run.tools = task, task, None, True
+    # This fixture exercises the managed file service, not application receipts.
+    run.project_apps = False
     run.gate.open = AsyncMock(return_value=None)
-    run.requests, run.permit_inputs = {}, {}
+    run.requests, run.permit_inputs, run.request_generations = {}, {}, {}
     request={"method":"mcpServer/elicitation/request","id":9,
              "params":{"serverName":"feature_files","_meta":{"codex_approval_kind":"mcp_tool_call"}}}
     for mode,scope,path,decision in [
