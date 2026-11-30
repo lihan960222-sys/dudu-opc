@@ -207,6 +207,7 @@ class Server:
             delegate = next(t for t in self.tools if t["name"] == "delegate")
             delegate["inputSchema"]["properties"]["mode"]["enum"] = ["work"]
             delegate["inputSchema"]["properties"].pop("read_only", None)
+            delegate["inputSchema"]["properties"]["completion_check"]["properties"]["kind"]["enum"] = ["report", "files", "commands"]
             delegate["description"] = (
                 "Assign one to four employees a scoped work item, including for short lookups. "
                 "Pass on the owner's objective and constraints in clear prose; the employee chooses how to do it. "

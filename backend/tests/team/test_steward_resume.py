@@ -1,4 +1,5 @@
 from uuid import uuid4
+from sqlalchemy import select
 
 from app.db.models import Thread
 from app.services import agent_store, feature_tasks
@@ -6,7 +7,10 @@ from app.team import service
 from tests.services.thread_harness import owner, sessions  # noqa: F401
 
 
-async def test_reply_keeps_original_task_and_owner_words(sessions, owner, tmp_path):
+async def test_reply_keeps_original_task_and_owner_words(sessions, owner, tmp_path, monkeypatch):
+    from app.core.config import settings
+    monkeypatch.setattr(settings, "STEWARD_STRICT_OWNER", owner)
+    monkeypatch.setenv("FEISHU_CONFIG", str(tmp_path / "no-feishu.json"))
     from types import SimpleNamespace
     from app.db.models import AgentJob, AgentJobEvent, WorkItem
     from app.services import attachments, thread_store
@@ -27,7 +31,7 @@ async def test_reply_keeps_original_task_and_owner_words(sessions, owner, tmp_pa
                                                workspace_path=str(tmp_path))
     jobs = Jobs(SimpleNamespace(session=sessions, owner_id=owner, adapters={"codex": CodexAdapter()}, hub=ThreadHub()))
 
-    async def assign(text, title, *, source=None, files=(), employee=None, retry=False, brief="精简过的摘要", project="P"):
+    async def assign(text, title, *, source=None, files=(), employee=None, retry=False, brief="精简过的摘要", project="P", check=None):
         async with sessions() as db:
             turn = await thread_store.start_turn(db, chat.id, text, origin="person",
                 attachments=[a.public() for a in files], **({"assignment_source": source} if source else {}))
@@ -35,6 +39,8 @@ async def test_reply_keeps_original_task_and_owner_words(sessions, owner, tmp_pa
             ctx=SimpleNamespace(approval_mode="ask", team=SimpleNamespace(team_id=lead.team_id, origin="person")))
         args = {"project":project, "task_title":title, "agent_id":(employee or staff).id,
                 "brief":brief, "done_when":"跑完测试"}
+        if check:
+            args["completion_check"] = check
         job = await jobs.enqueue(run, args, reply="resume")
         if retry:
             retried = await jobs.enqueue(run, {**args, "brief":"重试过程中重新生成的摘要"}, reply="resume")
@@ -75,7 +81,7 @@ async def test_reply_keeps_original_task_and_owner_words(sessions, owner, tmp_pa
         await db.commit()
     correction = "这单给错人了，交给二狗。已经做的别做第二遍。"
     _, changed = await assign(correction,"新标题",source={"reply_to_turn_id":first.id},employee=successor,retry=True,
-                              brief="PRIVATE_CHAT_WORDS copied into the proposed handoff")
+                              brief="PRIVATE_CHAT_WORDS copied into the proposed handoff", check={"kind":"inspection"})
     async with sessions() as db:
         import pytest
         from app.services.assignment_context import handoff_progress, resolve_assignment_context, resolve_card
@@ -86,6 +92,8 @@ async def test_reply_keeps_original_task_and_owner_words(sessions, owner, tmp_pa
         new_messages, refs = await employee_input(db, changed)
         assert [r["text"] for r in new_messages] == [correction] and not refs
         assert await feature_tasks.private_handoff(db,changed.task_id)
+        assert await db.scalar(select(AgentJobEvent.detail).where(
+            AgentJobEvent.job_id == changed.id, AgentJobEvent.kind == "completion_check")) == {"kind":"report"}
         progress = await handoff_progress(db, changed)
         assert progress["remote_write_receipts"] == 1 and progress["remote_writes_to_reconcile"] == 2
         assert "PRIVATE_CHAT_WORDS" not in str(progress) and not progress["accessible_files"]

@@ -185,6 +185,10 @@ def owner_supplied_check(check, text):
 
 def requested_output_check(check, text):
     """Keep only host checks grounded in the owner's request; employees choose their own method."""
+    if check["kind"] == "inspection":
+        # An inspection goal does not prescribe a filesystem tool. It may be
+        # verified through a program window, a browser, a terminal or other tools.
+        return {"kind": "report"}
     if check["kind"] not in ("commands", "files"):
         return check
     commands = []
@@ -202,7 +206,7 @@ def requested_output_check(check, text):
 
 
 async def steward_output_check(db, owner, context, target, task_id, check):
-    if check["kind"] not in ("commands", "files"):
+    if check["kind"] not in ("commands", "files", "inspection"):
         return check
     text = "\n".join([context.original_text, (context.quoted_owner or {}).get("text", "")])
     current = requested_output_check(check, text)

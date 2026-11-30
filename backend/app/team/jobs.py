@@ -202,6 +202,8 @@ class Jobs:
             from app.team import work_verification
             check=work_verification.contract(args.get("completion_check"))
             owner_handoff = context and settings.STEWARD_STRICT_OWNER == self.rt.owner_id
+            if owner_handoff and check["kind"] == "inspection":
+                check = {"kind":"report"}
             if restricted_handoff:
                 from app.services.assignment_context import owner_supplied_check
                 if not owner_supplied_check(check, context.original_text):
@@ -307,6 +309,8 @@ class Jobs:
                 prior_check=await db.scalar(select(AgentJobEvent.detail).where(
                     AgentJobEvent.job_id==earlier.id,AgentJobEvent.kind=="completion_check").limit(1))
                 if prior_check and prior_check.get("kind") in ("inspection","files","commands"):
+                    if owner_handoff and prior_check["kind"] == "inspection":
+                        prior_check = {"kind":"report"}
                     if owner_handoff and not restricted_handoff:
                         prior_check = await steward_output_check(db, self.rt.owner_id, context, target, earlier.task_id, prior_check)
                     if "completion_check" in args and check!=prior_check:
