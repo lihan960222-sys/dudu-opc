@@ -89,6 +89,71 @@ def _attachments(thread_id, started):
                  for a in (started or {}).get("attachments", []) if a.get("id"))
 
 
+async def _quoted_turn(db, owner, cited, thread, binding, before_turn_id=None):
+    prior = await db.get(Turn, cited)
+    if not prior or (before_turn_id is not None and prior.id >= before_turn_id):
+        raise ValueError("原消息已不可用。")
+    if prior.thread_id != thread.id:
+        await _owner_chat(db, owner, prior.thread_id)
+        other = await db.get(FeishuLeadChat, prior.thread_id)
+        if not binding or not other or (binding.channel, binding.project) != (other.channel, other.project):
+            raise ValueError("这条引用来自另一段对话。")
+    return prior
+
+
+def _check_reference_epoch(task_id, expected, scope):
+    if expected is not None and expected != scope.assignment_epoch:
+        raise ValueError(f"任务 #{task_id} 在这条消息送达后已改派，请按当前负责人核对。")
+
+
+async def dispatch_receipt_reference(db, owner, thread_id, ref_key, *, before_turn_id=None, current_epoch=False):
+    """Verify the persisted receipt event, its employee job and the quoting chat's scope."""
+    receipt = re.fullmatch(r"dispatch-receipt:([1-9]\d*)", ref_key or "")
+    if not receipt:
+        return None
+    thread, team = await _owner_chat(db, owner, thread_id)
+    binding = await db.get(FeishuLeadChat, thread.id)
+    record = await db.get(AgentJobEvent, int(receipt[1]))
+    job = await db.get(AgentJob, record.job_id) if record and record.kind == "dispatch_content" else None
+    employee = await db.get(Agent, job.assignee_agent_id) if job else None
+    if (not job or job.owner_id != owner or job.kind != "job" or job.mode != "work"
+            or job.origin_kind != "person" or not job.task_id or not job.requester_turn_id
+            or not employee or employee.owner_id != owner or employee.team_id != team.id):
+        raise ValueError("这条派工回执找不到当前老板团队的原工单。")
+    prior = await _quoted_turn(db, owner, job.requester_turn_id, thread, binding, before_turn_id)
+    source_thread = await db.get(Thread, prior.thread_id)
+    if job.requester_thread_id != prior.thread_id or job.requester_agent_id != source_thread.agent_id:
+        raise ValueError("这条派工回执与原对话不一致。")
+    query = select(FeatureScope).join(WorkItem, WorkItem.id == FeatureScope.task_id).where(
+        WorkItem.owner_id == owner, WorkItem.id == job.task_id, FeatureScope.project == job.project)
+    if binding and binding.project:
+        query = query.where(steward_task_scope(owner, binding.project, thread.id))
+    scope = await db.scalar(query)
+    if not scope:
+        raise service.TeamError("assignment_reference_scope", "任务编号不属于当前老板或项目。")
+    if current_epoch:
+        _check_reference_epoch(job.task_id, job.assignment_epoch, scope)
+    return job, scope, prior
+
+
+def _text_task_references(text):
+    # A URL fragment, issue number or quoted history is not an owner-supplied task number.
+    first = text.strip().splitlines()[0] if text.strip() else ""
+    first = re.sub(r"https?://[^\s<>，。；、！]+", "", first, flags=re.I)
+    ids, excluded = [], set()
+    for match in re.finditer(r"(?:任务\s*#?\s*|工单\s*#?\s*|\btask\s*#\s*|(?<![a-z0-9_/.:?&=-])#)(\d+)(?![\da-z_])", first, re.I):
+        before, after = first[max(0,match.start()-24):match.start()], first[match.end():]
+        unrelated = (re.search(r"(?:与|和|跟)[^，。；;]{0,8}$", before)
+                     and re.match(r"\s*(?:完全)?(?:无关|不相关|没关系)", after))
+        negative = re.search(r"(?:(?:不要|别)[^，。；;]{0,8}(?:并到|并入|合并到|沿用|继续|续办)"
+                             r"|独立于|(?:不是|并非)(?:要)?(?:继续|续办)?)\s*$", before)
+        if unrelated or negative:
+            excluded.add(int(match[1]))
+        else:
+            ids.append(int(match[1]))
+    return [task_id for task_id in ids if task_id not in excluded], excluded
+
+
 async def resolve_assignment_context(db, owner_id, turn_id):
     turn = await db.get(Turn, turn_id)
     if not turn or turn.origin not in (None, "person"):
@@ -109,27 +174,29 @@ async def resolve_assignment_context(db, owner_id, turn_id):
         DirectTurnReceipt.owner_id == owner_id, DirectTurnReceipt.turn_id == turn.id))
     ids = []
     quoted_owner = None
+    reference_epochs = dict((started or {}).get("reference_epochs") or {})
+    receipt_job = None
+    receipt_prior = None
     cited = source.get("reply_to_turn_id")
     if ref_key := source.get("reference_event_key"):
-        prior = await db.get(DirectTurnReceipt, (owner_id, ref_key))
-        legacy = await db.get(FeatureMessage, (owner_id, ref_key))
-        if prior:
-            cited = prior.turn_id
-        elif legacy and legacy.result.get("task_id"):
-            # The common card check below also validates the task's channel or default project.
-            ids.append(legacy.result["task_id"])
+        if receipt := await dispatch_receipt_reference(db, owner_id, thread.id, ref_key, before_turn_id=turn.id):
+            receipt_job, _, receipt_prior = receipt
+            cited = receipt_job.requester_turn_id
+            ids.append(receipt_job.task_id)
+            reference_epochs[str(receipt_job.task_id)] = receipt_job.assignment_epoch
         else:
-            raise ValueError("这条引用找不到原工单，请核对任务编号。")
+            prior = await db.get(DirectTurnReceipt, (owner_id, ref_key))
+            legacy = await db.get(FeatureMessage, (owner_id, ref_key))
+            if prior:
+                cited = prior.turn_id
+            elif legacy and legacy.result.get("task_id"):
+                # The common card check below also validates the task's channel or default project.
+                ids.append(legacy.result["task_id"])
+            else:
+                raise ValueError("这条引用找不到原工单，请核对任务编号。")
     if cited:
-        prior = await db.get(Turn, cited)
-        if not prior or prior.id >= turn.id:
-            raise ValueError("原消息已不可用。")
-        if prior.thread_id != thread.id:
-            await _owner_chat(db, owner_id, prior.thread_id)
-            other = await db.get(FeishuLeadChat, prior.thread_id)
-            if not binding or not other or (binding.channel, binding.project) != (other.channel, other.project):
-                raise ValueError("这条引用来自另一段对话。")
-        related = await _tasks_for_turn(db, owner_id, prior)
+        prior = receipt_prior or await _quoted_turn(db, owner_id, cited, thread, binding, turn.id)
+        related = [receipt_job.task_id] if receipt_job else await _tasks_for_turn(db, owner_id, prior)
         ids.extend(related)
         if not related and prior.origin in (None, "person"):
             original = await db.scalar(select(Event.data).where(Event.turn_id==prior.id, Event.type=="turn.started"))
@@ -141,18 +208,11 @@ async def resolve_assignment_context(db, owner_id, turn_id):
                     "attachments":list(_attachments(prior.thread_id, original))}
     if source.get("reference_task_id"):
         ids.append(source["reference_task_id"])
-    # A URL fragment, issue number or quoted history is not an owner-supplied task number.
+    text_ids, excluded = _text_task_references(text)
+    # A verified quote can supply background without making its old card the target.
+    ids = [task_id for task_id in ids if task_id not in excluded]
     if not ids:
-        first = text.strip().splitlines()[0] if text.strip() else ""
-        first = re.sub(r"https?://[^\s<>，。；、！]+", "", first, flags=re.I)
-        for match in re.finditer(r"(?:任务\s*#?\s*|工单\s*#?\s*|\btask\s*#\s*|(?<![a-z0-9_/.:?&=-])#)(\d+)(?![\da-z_])", first, re.I):
-            before, after = first[max(0,match.start()-24):match.start()], first[match.end():]
-            unrelated = (re.search(r"(?:与|和|跟)[^，。；;]{0,8}$", before)
-                         and re.match(r"\s*(?:完全)?(?:无关|不相关|没关系)", after))
-            excluded = re.search(r"(?:(?:不要|别)[^，。；;]{0,8}(?:并到|并入|合并到|沿用|继续|续办)"
-                                 r"|独立于|(?:不是|并非)(?:要)?(?:继续|续办)?)\s*$", before)
-            if not unrelated and not excluded:
-                ids.append(int(match[1]))
+        ids.extend(text_ids)
     if ids:
         query = select(WorkItem.id).join(FeatureScope, FeatureScope.task_id == WorkItem.id).where(
             WorkItem.owner_id == owner_id, WorkItem.id.in_(ids))
@@ -176,7 +236,7 @@ async def resolve_assignment_context(db, owner_id, turn_id):
     attachments = _attachments(thread.id, started)
     return AssignmentContext(turn.id, thread.id, direct.event_key if direct else f"owner-turn-{turn.id}",
                              text, attachments, project, tuple(dict.fromkeys(ids)), tuple(named),
-                             (started or {}).get("reference_epochs") or {}, cited, source.get("reference_event_key"), quoted_owner)
+                             reference_epochs, cited, source.get("reference_event_key"), quoted_owner)
 
 
 def _chat_tasks(owner, thread_id):
@@ -322,6 +382,10 @@ async def resolve_card(db, owner, context, target, args):
         raise ValueError("请提供有效的项目名称。")
     if args.get("task_title") is not None and not isinstance(args["task_title"],str):
         raise ValueError("请提供简短的任务标题。")
+    if not ids and _text_task_references(context.original_text)[1]:
+        # Model-selected IDs, continuation hints and matching titles cannot undo
+        # the owner's explicit separation from the referenced work.
+        return None
     transfer = bool(context.named_agent_ids and re.search(
         r"给错人|派错人|改派|转交给|交接给|改交给|换.{0,20}接手|\breassign\b", context.original_text.partition("\n")[0], re.I))
     query = select(WorkItem, FeatureScope).join(FeatureScope, FeatureScope.task_id == WorkItem.id).where(
@@ -370,8 +434,7 @@ async def resolve_card(db, owner, context, target, args):
         raise ValueError("请结合老板的原话和当前对话，从可见工单中选择并传入 task_id。仍无法区分时再询问老板。候选：" + choices)
     card, scope = rows[0]
     expected = context.reference_epochs.get(str(card.id))
-    if expected is not None and expected != scope.assignment_epoch:
-        raise ValueError(f"任务 #{card.id} 在这条消息送达后已改派，请按当前负责人核对。")
+    _check_reference_epoch(card.id, expected, scope)
     if card.agent_id != target and target not in context.named_agent_ids:
         raise ValueError(f"任务 #{card.id} 由员工 {card.agent_id} 经办，请按原负责人续办。")
     if card.agent_id != target and len(context.named_agent_ids) != 1:

@@ -82,7 +82,7 @@ async def project_context(db,owner,project,thread_id=None):
 async def assignment_status(worker, row, message):
     from app.db.session import AsyncSessionLocal
     from app.db.models import DirectTurnReceipt, FeatureMessage, WorkColumn
-    from app.services.assignment_context import _tasks_for_turn, steward_task_scope
+    from app.services.assignment_context import _tasks_for_turn, dispatch_receipt_reference, steward_task_scope
     from .direct_requests import source_reference
     owner = worker.cfg.get("owner_id")
     project = worker.cfg.get("project")
@@ -96,8 +96,14 @@ async def assignment_status(worker, row, message):
                     steward_task_scope(owner, project, worker.cfg.get('steward_thread')), Agent.owner_id==owner)
         if "reference_event_key" in reference:
             key = reference["reference_event_key"]
-            prior = await db.get(DirectTurnReceipt,(owner,key))
-            if prior and (turn := await db.get(Turn,prior.turn_id)):
+            try:
+                receipt = await dispatch_receipt_reference(db, owner, worker.cfg.get('steward_thread'), key, current_epoch=True)
+            except ValueError as error:
+                return str(error)
+            prior = await db.get(DirectTurnReceipt,(owner,key)) if not receipt else None
+            if receipt:
+                ids = [receipt[0].task_id]
+            elif prior and (turn := await db.get(Turn,prior.turn_id)):
                 ids = await _tasks_for_turn(db, owner, turn)
             else:
                 old = await db.get(FeatureMessage,(owner,key))

@@ -34,6 +34,14 @@ def source_reference(db, app, msg):
             and (i.task is not null or exists(select 1 from direct_turns d where d.app=i.app and d.event=i.event))
             limit 1""",(app,*params,key,key)).fetchone()
         if prior:
+            receipt = db.execute("""select n.version from dispatch_receipt_notices n
+                join outbox o on o.id=n.outgoing where n.app=? and n.event=?
+                and o.remote=? and o.role='steward' and o.state='sent'""",
+                (prior["app"], prior["event"], key)).fetchone()
+            if receipt:
+                # Keep the exact persisted employee receipt, not its shared owner message.
+                # The backend verifies this dispatch_content event and its job scope.
+                return {"reference_event_key":f"dispatch-receipt:{receipt['version']}"}
             return {"reference_event_key":event_key(prior), **({"reference_task_id":prior["task"]} if prior["task"] else {})}
         # Older task acknowledgements have a task id and no reply-to. Resolve
         # them only when this same authenticated conversation owns that task.
