@@ -267,16 +267,41 @@ def requested_output_check(check, text):
             commands.append(command)
     files = [entry for entry in check.get("files", []) if entry["path"] in text
              or entry["path"].replace("/", "\\") in text]
+    # Shared locations apply to a connected file list, including files belonging
+    # to another employee and therefore absent from this completion check.
+    file_token = r'''(?:`[^`\r\n]+`|"[^"\r\n]+"|'[^'\r\n]+'|[^\s，、,；;。!?！？`"'<>|]+\.[A-Za-z0-9]{1,16})'''
+    separator = r"\s*(?:、|，|,|和|或|以及|与|及|\band\b|\bor\b)\s*"
+    directory = r"(?P<directory>工作目录|岗位目录|项目根目录|任务目录)"
+
+    def positive_location(match):
+        before = re.split(r"[，。；,;！!？?\n]|而是|改为|改成", text[:match.start()])[-1]
+        relation = match.groupdict().get("relation") or ""
+        if not relation and re.search(r"(?:工作目录|岗位目录|项目根目录|任务目录)(?:下|里|的)",
+                                      text[match.start()+len(match["directory"]):match.start("target")]):
+            return False
+        if not relation and re.search(r"[,，]", match[0]):
+            # A comma may separate list items or independent instructions. A
+            # predicate after the complete following list belongs to that new
+            # clause; checking only the immediate conjunction would miss it.
+            after = re.sub(r'''^[`"']?\s*''', "", text[match.end():])
+            following = re.match(r"(?:" + separator + file_token + r")*", after)
+            after = after[following.end():].lstrip()
+            if not re.match(r"$|[，、,。；;！!？?\n]", after):
+                return False
+        return not re.search(r"(?:不要|别|不用|不必|无需|禁止|不)(?:再)?(?:把|将|写|存|移|放|另存|保存|复制|拷贝|在)",
+                             before + relation)
+
     located = []
     for entry in files:
         path = re.escape(entry["path"]).replace("/", r"[/\\]")
-        directory = r"(工作目录|岗位目录|项目根目录|任务目录)"
-        locations = [(match.end(), match[1]) for match in re.finditer(
-            directory + r"(?:下|里)?(?:的)?\s*[`\"']?" + path, text)]
-        # Also bind destinations written after this file (e.g. "result.txt 移到任务目录").
-        # Stay within a short relation in the same clause, never across another file.
-        locations.extend((match.end(), match[1]) for match in re.finditer(
-            path + r"[`\"']?\s*[\u4e00-\u9fff]{0,12}?(?:到|在|入|至)\s*" + directory, text))
+        locations = [(match.end(), match["directory"]) for match in re.finditer(
+            directory + r"(?:下|里)?(?:的)?\s*(?:" + file_token + separator + r")*[`\"']?(?P<target>" + path + ")", text)
+            if positive_location(match)]
+        # A destination may follow one file or the whole coordinated list.
+        locations.extend((match.end(), match["directory"]) for match in re.finditer(
+            path + r"[`\"']?(?:" + separator + file_token + r")*\s*"
+            r"(?P<relation>[\u4e00-\u9fff]{0,12}?(?:到|在|入|至))\s*" + directory, text)
+            if positive_location(match))
         if locations:
             entry = {**entry, "scope":"task" if max(locations)[1] == "任务目录" else "role"}
         located.append(entry)
