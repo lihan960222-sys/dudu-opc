@@ -595,6 +595,13 @@ class Worker:
         direct_requests.send(self,row)
 
     async def tick(self):
+        if not getattr(self, '_binding_healed', False):
+            try:
+                from .lead_chat import heal_after_history_reset
+                await heal_after_history_reset(self.cfg)
+                self._binding_healed = True
+            except Exception:
+                pass  # the backend may not be listening yet; try again next tick
         from .lead_chat import publish_reports,register_report
         # Posted decisions and soon-expiring cards take priority over reports,
         # attachment preparation, and routine work already waiting in the inbox.

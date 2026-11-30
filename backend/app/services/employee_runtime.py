@@ -141,19 +141,38 @@ def _collector_path(owner_id: str, employee_id: int) -> Path:
     return path
 
 
+def _collector_candidates(owner_id: str, employee_id: int) -> tuple[Path, ...]:
+    """Every data directory the collector flag may live in.
+
+    The Feishu gateway can be started without SQLITE_PATH, so it may look at the default
+    profile directory while the desktop app keeps its data under %LOCALAPPDATA%. Checking
+    both keeps the flag readable from either process.
+    """
+    if not isinstance(owner_id, str) or not owner_id or type(employee_id) is not int or employee_id < 1:
+        raise ValueError("Invalid employee identity.")
+    owner = hashlib.sha256(owner_id.encode()).hexdigest()
+    name = f"collector-{owner}.json"
+    bases = [settings.SQLITE_FILE.resolve().parent]
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        bases.append(Path(local) / "SuparagentSteward")
+    return tuple(base / "employee-settings" / str(employee_id) / name for base in dict.fromkeys(bases))
+
+
 def collector_enabled(owner_id: str, employee_id: int) -> bool:
     """Whether this employee is a silent collector: its Feishu DM is an inbox, not a chat."""
-    path = _collector_path(owner_id, employee_id)
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        return False
-    if (stat.S_ISREG(info.st_mode) and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-            and info.st_nlink == 1 and info.st_size <= 8192):
-        value = path.read_bytes().strip()
-        if value in (b"true", b"false"):
-            return value == b"true"
-    raise BoundaryUnavailable("无法识别这名员工的收集设置，请检查本机数据目录。")
+    for path in _collector_candidates(owner_id, employee_id):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if (stat.S_ISREG(info.st_mode) and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                and info.st_nlink == 1 and info.st_size <= 8192):
+            value = path.read_bytes().strip()
+            if value in (b"true", b"false"):
+                return value == b"true"
+        raise BoundaryUnavailable("无法识别这名员工的收集设置，请检查本机数据目录。")
+    return False
 
 
 def save_collector(owner_id: str, employee_id: int, enabled: bool) -> None:
@@ -169,8 +188,10 @@ def collector_inbox_path(owner_id: str, employee_id: int) -> Path:
     """One JSONL file per collector: what the owner sent, kept until a summary reads it."""
     if not isinstance(owner_id, str) or not owner_id or type(employee_id) is not int or employee_id < 1:
         raise ValueError("Invalid employee identity.")
-    folder = settings.SQLITE_FILE.resolve().parent / "collector-inbox"
-    return folder / f"{employee_id}.jsonl"
+    for flag in _collector_candidates(owner_id, employee_id):
+        if flag.exists():
+            return flag.parent.parent.parent / "collector-inbox" / f"{employee_id}.jsonl"
+    return settings.SQLITE_FILE.resolve().parent / "collector-inbox" / f"{employee_id}.jsonl"
 
 
 def native_allowed(owner_id: str) -> bool:

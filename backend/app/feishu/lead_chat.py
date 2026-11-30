@@ -230,3 +230,29 @@ async def publish_reports(worker):
                                                  (row["app"],row["event"])).fetchone()
                     if outgoing:
                         bind_outgoing(worker.db,outgoing[0],dispatches[job.id])
+
+
+async def heal_after_history_reset(cfg):
+    """A cleared history empties the lead thread but leaves its vendor binding behind.
+
+    Leaving the binding in place makes every later message fail the signature check and the
+    gateway drops it silently. When the bound chat has no turns at all, remove the binding so
+    the next message rebuilds it.
+    """
+    from sqlalchemy import func, select
+    from app.db.models import FeishuLeadChat, Thread, Turn
+    from app.db.session import AsyncSessionLocal
+    from app.db.transactions import begin_write
+    anchor = cfg.get("steward_thread")
+    if not anchor:
+        return
+    async with AsyncSessionLocal() as db:
+        await begin_write(db)
+        thread = await db.get(Thread, anchor)
+        turns = await db.scalar(select(func.count()).select_from(Turn).where(Turn.thread_id == anchor))
+        if thread is None or turns:
+            return
+        bound = await db.get(FeishuLeadChat, anchor)
+        if bound is not None:
+            await db.delete(bound)
+            await db.commit()
