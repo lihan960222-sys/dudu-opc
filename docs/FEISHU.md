@@ -2,7 +2,7 @@
 
 网关单独启动。嘟嘟通过长连接收取老板的私聊。每个专业机器人用自己的应用身份在指定群里发进度；开通只读咨询的专业机器人还会回复老板主动发来的私聊。启用前先在测试租户操作。
 
-1. 为管家和每个专业角色分别创建企业自建应用，启用机器人。把专业机器人加入工作群。给发言的应用申请 `im:message:send_as_bot` 和收发媒体所需的 `im:resource`。给管家额外申请接收单聊消息的 `im:message.p2p_msg:readonly` 权限，在事件订阅中选择长连接并订阅 `im.message.receive_v1`，发布应用版本。记录租户标识、应用标识、管家应用中用户的 open_id 和专业机器人可见的目标群 chat_id。权限名称和审批以应用控制台为准。[飞书消息接口](https://open.feishu.cn/document/server-docs/im-v1/message/reply) · [官方长连接 SDK](https://github.com/larksuite/oapi-sdk-python)
+1. 为管家和每个专业角色分别创建企业自建应用，启用机器人。把专业机器人加入工作群。给发言的应用申请 `im:message:send_as_bot` 和上传媒体所需的 `im:resource`。给管家额外申请接收单聊消息的 `im:message.p2p_msg:readonly`，以及下载老板消息中图片、文件所需的应用身份权限 `im:message:readonly`。接收消息事件和上传媒体的权限不能代替附件下载权限；若应用已有下载接口接受的其他消息读取权限，不必重复申请。在事件订阅中选择长连接并订阅 `im.message.receive_v1`，发布应用版本。记录租户标识、应用标识、管家应用中用户的 open_id 和专业机器人可见的目标群 chat_id。权限名称和审批以应用控制台为准。[飞书消息接口](https://open.feishu.cn/document/server-docs/im-v1/message/reply) · [消息资源下载接口](https://open.feishu.cn/document/server-docs/im-v1/message/get-2) · [官方长连接 SDK](https://github.com/larksuite/oapi-sdk-python)
 2. 在本地后端创建角色，记下数字 agent ID；为角色配置本地目录和模型。在团队设置里将管家设为负责人，专业角色加入同一团队。复制 `backend/feishu.example.json` 到本机私有目录，填写这些 ID，独立本机后端固定使用的 owner_id（local-owner）、项目和地址。每个专业角色独占一个飞书应用。更换用户、租户或重新分配群时，新建 state_dir，避免历史投递流向新的收件方。
 3. 把各应用密钥设在网关进程读取的环境变量中，变量名对应配置中的 secret_env。网关与执行后端使用不同的进程环境，勿把这些密钥传给执行进程。网关与后端必须使用同一数据库及凭据加密配置。若后端要求设备令牌，从 Settings → Account & privacy → Devices 创建一次性配对码。收发聊天和附件可选择 chat；启用主动建议时选择包含 manage 的范围，然后在本机执行下文的配对命令。配置中填写 `"backend_token_env": "FEISHU_BACKEND_TOKEN"`，网关会以 Authorization: Bearer 方式提交设备令牌。chat 范围可发起会话并上传附件。本模块适用本机独立后端；桌面壳的临时启动令牌另有启动流程。
 4. 从 backend 目录安装依赖并启动。先运行后端数据库迁移并启动本机服务，再运行下面的网关命令。默认只接收并保存任务与附件。确认本机任务执行环境可限制目录访问后，把 isolated_runner_enabled 改为 true，再重启网关。已有 held 事件可按下文恢复。
@@ -56,6 +56,8 @@ $env:FEISHU_BACKEND_TOKEN = $paired.token
 ```
 
 ## 停机、恢复和核对
+
+附件下载返回 `HTTP 400 / 99991672` 时，先在大嘴应用的权限管理中检查**应用身份**的消息读取权限，再检查该权限是否随版本发布并获批准。接口要求 `im:message.history:readonly`、`im:message:readonly`、`im:message` 中任一项；新配置优先查看当前控制台支持的 `im:message:readonly`。这与后文为二狗等员工读取联系人聊天而申请的用户身份授权是两条通道，不能互相替代。故障恢复后按原事件恢复，不另建工单或重打附件数据；已发起员工执行的事件先核对原请求与回执。[飞书权限错误说明](https://open.feishu.cn/document/faq/trouble-shooting/how-to-fix-the-99991672-error?lang=zh-CN)
 
 网关重启会读取未处理消息，恢复已绑定的下载，并查询已取得 turn ID 的运行结果。网关在发起执行前落盘保存完整请求及唯一编号。后端把请求与 turn 放在同一笔事务中登记。连接中断后网关使用相同编号和内容续查，后端会返回原 turn。已在运行的任务遇到查询错误会继续核对。飞书发送结果不明时，投递记录进入 verify。运行 `python -m app.feishu --status` 查看事件及投递编号。核实故障已修复后，用 `--resume-held 事件编号` 重新处理 held 事件。发送结果不明时，先检查飞书原群话题或管家私聊。找到消息后用 `--confirm-message 投递编号 om_消息编号` 登记；确认未发送才用 `--retry-unsent 投递编号`。若记录来自未保存请求编号的旧网关，需在本地任务会话核对执行情况；新网关不会自动重发这些旧请求。
 
