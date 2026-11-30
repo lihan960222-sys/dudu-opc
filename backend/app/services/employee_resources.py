@@ -77,18 +77,18 @@ def save_new(folder, name, data):
     """Publish complete bytes without clobbering a concurrent delivery; replay reuses its copy."""
     name = _name(name)
     digest = hashlib.sha256(data).hexdigest()
-    with _pin_folder(folder):
-        with tempfile.NamedTemporaryFile(dir=folder, prefix=".dudu-delivery-", delete=False) as output:
-            staged = Path(output.name)
-            try:
-                output.write(data)
-                output.flush()
-                os.fsync(output.fileno())
-            except BaseException:
-                output.close()
-                staged.unlink(missing_ok=True)
-                raise
+    with _pin_folder(folder), tempfile.NamedTemporaryFile(dir=folder, prefix=".dudu-delivery-", delete=False) as output:
+        staged = Path(output.name)
         try:
+            output.write(data)
+            output.flush()
+            os.fsync(output.fileno())
+            if os.name == "nt":
+                output.close()  # Windows requires a closed source for rename.
+            else:
+                import fcntl
+                # Hold the inode until the temporary name has been unlinked.
+                fcntl.flock(output.fileno(), fcntl.LOCK_EX)
             target = folder / name
             for index in range(100):
                 if index:
@@ -104,10 +104,16 @@ def save_new(folder, name, data):
                     if target.is_file() and not target.is_symlink() and target.stat().st_size == len(data):
                         fd, info, final = workspace_files._open_confined(folder, target)
                         with os.fdopen(fd, "rb") as existing:
+                            if os.name != "nt" and info.st_nlink > 1:
+                                # A concurrent publisher may still own the temporary link.
+                                fcntl.flock(fd, fcntl.LOCK_SH)
+                                info = os.fstat(fd)
                             if info.st_nlink == 1 and final == target and existing.read(len(data) + 1) == data:
                                 return target
             raise ValueError("目标目录同名版本过多，请指定新名称。")
         finally:
+            if os.name == "nt" and not output.closed:
+                output.close()
             staged.unlink(missing_ok=True)
 
 
