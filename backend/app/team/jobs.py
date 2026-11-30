@@ -96,7 +96,7 @@ class Jobs:
             if (settings.STEWARD_STRICT_OWNER == self.rt.owner_id and caller.id == team.lead_agent_id
                     and thread and thread.kind == 'chat' and (reply != 'resume' or mode != 'work')):
                 raise service.TeamError('use_scoped_delegate',
-                    '请用 delegate 派到员工的岗位项目。短问题也用这个入口，只读任务可设 read_only。')
+                    '请用 delegate 派到员工的岗位项目。短问题也用这个入口，员工自行选择执行方法。')
             automated = mode == 'work' and await progress_review.automated_turn(db, turn)
             source_holder = None
             previous = None
@@ -314,9 +314,13 @@ class Jobs:
                     check=prior_check
             own_mode = child.approval_mode
             from app.services.routine_service import effective_approval_mode  # routine_service imports the runtime, which imports this module
-            if (mode == 'consult' or args.get("read_only") or (check and check.get('kind') == 'inspection')
+            # The steward's delivery classification is not an employee permission
+            # setting. Owner instructions travel verbatim; native execution keeps
+            # the employee's configured grant, including during inspections.
+            if (mode == 'consult' or (not owner_handoff and (
+                    args.get("read_only") or (check and check.get('kind') == 'inspection')
                     or (earlier and earlier.approval_mode == "plan")
-                    or (pin and (pin.get("read_only") or pin.get("action")=="read_document"))):
+                    or (pin and (pin.get("read_only") or pin.get("action")=="read_document"))))):
                 approval_mode = 'plan'
             elif nested:
                 from app.team.steward_review import delegated_mode

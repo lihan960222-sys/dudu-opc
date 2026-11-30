@@ -206,11 +206,14 @@ class Server:
             self.tools = [deepcopy(t) if t["name"] == "delegate" else t for t in self.tools if t["name"] != "ask_agent"]
             delegate = next(t for t in self.tools if t["name"] == "delegate")
             delegate["inputSchema"]["properties"]["mode"]["enum"] = ["work"]
+            delegate["inputSchema"]["properties"].pop("read_only", None)
             delegate["description"] = (
                 "Assign one to four employees a scoped work item, including for short lookups. "
                 "Pass on the owner's objective and constraints in clear prose; the employee chooses how to do it. "
                 "Use done_when for the requested outcome. Preserve the original document and source across follow-ups. "
-                "Only specify exact command or file checks when the owner supplied them. Set read_only for inspections. "
+                "Only specify exact command or file checks when the owner supplied them. "
+                "You cannot change the employee's tools, environment or execution permissions. "
+                "Label your added context and suggestions as steward additions; they do not replace the owner's instructions. "
                 "The receipt confirms assignment. End the turn to receive the employees' reports."
             )
 
