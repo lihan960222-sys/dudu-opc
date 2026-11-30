@@ -823,9 +823,9 @@ def resolve_project_runtime(agent, task, *, approval_mode, readable_roots=(),
     native_shell = native_shell_enabled(agent.owner_id, agent.id)
     if native_shell and not native_allowed(agent.owner_id):
         raise BoundaryUnavailable("原生执行档只在本机所有者自己的工作站可用。")
-    # A stale switch cannot override an owner lowering the employee's edit mode.
-    native_shell = (native_shell and writable and agent.approval_mode in ("accept_edits", "full_access")
-                    and approval_mode in ("accept_edits", "full_access"))
+    # Read-only work stays in the sandboxed tier; anything that may edit runs in the owner's
+    # own environment. The old two-mode list made "ask" silently fall back to the container.
+    native_shell = native_shell and writable
     choice.validate((root, *peers, *protected_roots))
     from app.services import shared_library
     pins = shared_library.project_files(agent.owner_id, root)

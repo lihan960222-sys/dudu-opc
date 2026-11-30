@@ -413,7 +413,7 @@ def test_native_tier_is_opt_in_and_keeps_the_v2_settings_file_untouched(tmp_path
         model_vendor="openai", assignment_epoch=2)
     assert not read_only.native_shell and not read_only.writable
     role.approval_mode = "ask"
-    assert not employee_runtime.resolve_project_runtime(role, task, approval_mode="accept_edits",
+    assert employee_runtime.resolve_project_runtime(role, task, approval_mode="accept_edits",
         model_vendor="openai", assignment_epoch=2).native_shell
     employee_runtime.save_native_shell(owner, employee, False)
     assert employee_runtime.native_shell_enabled(owner, employee) is False
