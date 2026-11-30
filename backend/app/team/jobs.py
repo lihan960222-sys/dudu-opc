@@ -1751,6 +1751,7 @@ class Jobs:
             prompt=self.assignment_prompt(current)
             if current.task_id and current.mode=="work":
                 async with self.rt.session() as db:
+                    await begin_write(db)
                     from app.services.assignment_dispatch import content
                     payload = (await content(db, current)).detail
                     if (payload.get("check") or {}).get("files"):

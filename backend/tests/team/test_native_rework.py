@@ -1,6 +1,7 @@
 """A native project rework keeps its prior job distinct from Feishu metadata."""
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock
+import pytest
 
 from sqlalchemy import select
 
@@ -53,7 +54,8 @@ async def test_local_rework_with_feishu_capabilities_preserves_prior_job(session
     assert next_job.rework
 
 
-async def test_employee_starts_with_saved_dispatch_and_pre_write_file_baseline(sessions, owner, tmp_path, monkeypatch):
+@pytest.mark.parametrize("competing_write", [False, True])
+async def test_employee_starts_with_saved_dispatch_and_pre_write_file_baseline(sessions, owner, tmp_path, monkeypatch, competing_write):
     from app.services.assignment_dispatch import content, render
     from app.feishu.dispatch_receipt import describe
     monkeypatch.setattr(settings, "STEWARD_STRICT_OWNER", owner)
@@ -72,6 +74,7 @@ async def test_employee_starts_with_saved_dispatch_and_pre_write_file_baseline(s
              ctx=NS(approval_mode="ask", team=NS(team_id=lead.team_id, origin="person")))
     rt = NS(session=sessions, owner_id=owner, adapters={"codex":CodexAdapter()}, hub=ThreadHub())
     jobs = Jobs(rt)
+    monkeypatch.setattr(jobs, "kick", lambda:None)
     job = await jobs.enqueue(run, {"agent_id":employee.id,"brief":"补充：结果包含标记 C03。","project":"P",
         "completion_check":{"kind":"files","files":[{"scope":"role","path":"result.txt"}]}}, reply="resume")
     async with sessions() as db:
@@ -80,6 +83,19 @@ async def test_employee_starts_with_saved_dispatch_and_pre_write_file_baseline(s
         saved = (await content(db, row)).detail
         await db.commit()
     prompts = []
+    if competing_write:
+        import sqlite3
+        from app.team import work_verification
+        capture = work_verification.capture_outputs
+        def snapshot_while_another_writer_commits(*args):
+            try:
+                with sqlite3.connect(str(settings.SQLITE_FILE), timeout=0) as writer:
+                    writer.execute("update agent set title='Concurrent metadata update' where id=?", (employee.id,))
+            except sqlite3.OperationalError as error:
+                if "locked" not in str(error):
+                    raise
+            return capture(*args)
+        monkeypatch.setattr(work_verification, "capture_outputs", snapshot_while_another_writer_commits)
     async def send(thread_id, prompt, **kwargs):
         prompts.append(prompt)
         async with sessions() as db:

@@ -126,6 +126,7 @@ async def register_report(worker,row,turn):
     if not cfg.get('owner_id') or not actor:
         return False
     async with session.AsyncSessionLocal() as db:
+        await begin_write(db)
         root=await db.scalar(select(AgentJob).where(AgentJob.owner_id==cfg['owner_id'],AgentJob.kind=='root',
             AgentJob.requester_agent_id==actor,AgentJob.assignee_agent_id==actor,AgentJob.requester_thread_id==row['thread'],
             AgentJob.requester_turn_id==row['turn']))
@@ -160,6 +161,7 @@ async def publish_reports(worker):
     if not rows:
         return
     async with session.AsyncSessionLocal() as db:
+        await begin_write(db)
         jobs={j.id:j for j in await db.scalars(select(AgentJob).where(AgentJob.id.in_([r['job'] for r in rows]),
             AgentJob.kind=='root',AgentJob.owner_id==cfg['owner_id'],AgentJob.requester_agent_id==actor,
             AgentJob.assignee_agent_id==actor))}

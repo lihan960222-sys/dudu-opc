@@ -16,8 +16,9 @@ from tests.services.thread_harness import owner, sessions  # noqa: F401
 
 
 @pytest.mark.parametrize("root_status", ["waiting", "completed"])
+@pytest.mark.parametrize("competing_write", [False, True])
 async def test_receipt_shows_owner_words_and_actual_employee_brief_once(
-        sessions, owner, tmp_path, monkeypatch, root_status):
+        sessions, owner, tmp_path, monkeypatch, root_status, competing_write):
     original = "让 Jensen 检查测试文件，告诉我结果。"
     brief = "大嘴补充：先核对文件是否完整，具体方法由你选择。"
     async with sessions() as db:
@@ -42,6 +43,20 @@ async def test_receipt_shows_owner_words_and_actual_employee_brief_once(
         db.add(AgentJobEvent(job_id=child.id, kind="owner_request", detail={"turn_id":turn.id,"text":original}))
         await db.commit()
     monkeypatch.setattr(session, "AsyncSessionLocal", sessions)
+    if competing_write:
+        import sqlite3
+        from app.core.config import settings
+        from app.feishu import dispatch_receipt
+        describe = dispatch_receipt.describe
+        async def describe_during_another_commit(db, owner_id, root_id):
+            try:
+                with sqlite3.connect(str(settings.SQLITE_FILE), timeout=0) as writer:
+                    writer.execute("update agent set title='Concurrent metadata update' where id=?", (employee.id,))
+            except sqlite3.OperationalError as error:
+                if "locked" not in str(error):
+                    raise
+            return await describe(db, owner_id, root_id)
+        monkeypatch.setattr(dispatch_receipt, "describe", describe_during_another_commit)
     cfg = {"owner_id":owner, "steward":{"agent_id":lead.id,"app_id":"lead"}, "roles":{}}
     with closing(journal(tmp_path / "gateway.sqlite3")) as store:
         worker = Worker(cfg, SimpleNamespace(db=store))

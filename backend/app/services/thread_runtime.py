@@ -975,6 +975,8 @@ class ThreadRuntime:
             from app.db.models import AgentJob, FeatureMessage
             from app.services.assignment_dispatch import content
             async with self.session() as db:
+                from app.db.transactions import begin_write
+                await begin_write(db)
                 receipt = await db.get(FeatureMessage, (self.owner_id,feature_event_key))
                 job = await db.get(AgentJob, receipt.result["job_id"])
                 forwarded = (await content(db, job)).detail["attachments"]
