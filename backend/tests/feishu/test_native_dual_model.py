@@ -9,6 +9,7 @@ import shutil
 import sqlite3
 import threading
 import time
+import traceback
 from uuid import uuid4
 
 import httpx
@@ -99,6 +100,37 @@ async def test_feishu_deepseek_lead_delegates_to_gpt_and_receives_report(tmp_pat
     exe=shutil.which('codex.exe')
     if not exe:
         pytest.skip('Codex unavailable')
+    # The adapter turns spawn exceptions into cli_unavailable. Preserve the
+    # original failure here without changing resolution, launch options or retries.
+    from app.services.stdio_rpc import StdioRpc
+    original_spawn=StdioRpc.spawn
+    process_starts=[]
+    diagnostics=tmp_path/'codex-process-starts.json'
+    def save_process_starts():
+        diagnostics.write_text(json.dumps(process_starts,ensure_ascii=False,indent=2),encoding='utf-8')
+    async def observed_spawn(cls,args,**kwargs):
+        executable=Path(args[0])
+        cwd=Path(kwargs['cwd'])
+        entry={'executable':str(executable),'executable_exists':executable.is_file(),
+               'cwd':str(cwd),'cwd_exists':cwd.is_dir(),
+               'employee_project':bool(kwargs.get('employee_project')),
+               'sandbox':bool(kwargs.get('sandbox')),'status':'starting'}
+        if len(process_starts)<16:
+            process_starts.append(entry)
+        save_process_starts()
+        try:
+            rpc=await original_spawn(args,**kwargs)
+        except BaseException as exc:
+            entry.update(status='failed',exception_type=type(exc).__name__,
+                         exception=str(exc)[:2000],errno=getattr(exc,'errno',None),
+                         winerror=getattr(exc,'winerror',None),
+                         traceback=''.join(traceback.format_exception(exc))[-6000:])
+            save_process_starts()
+            raise
+        entry.update(status='started',pid=rpc.proc.pid)
+        save_process_starts()
+        return rpc
+    monkeypatch.setattr(StdioRpc,'spawn',classmethod(observed_spawn))
     server=ThreadingHTTPServer(('127.0.0.1',0),ModelFixture)
     server.requests=[]
     server.delegated=False
@@ -200,7 +232,9 @@ async def test_feishu_deepseek_lead_delegates_to_gpt_and_receives_report(tmp_pat
                     jobs=(await db.scalars(select(AgentJob).where(AgentJob.owner_id==owner))).all()
                     statuses=[(t.status,t.error_code,t.result) for t in rows]
                     if any(t.status=='failed' for t in rows) or any(j.status=='failed' for j in jobs):
-                        pytest.fail(str((statuses,[(j.status,j.outcome_detail) for j in jobs],[(p,r['model']) for p,r in server.requests])))
+                        pytest.fail(str({'turns':statuses,'jobs':[(j.status,j.outcome_detail) for j in jobs],
+                                         'model_requests':[(p,r['model']) for p,r in server.requests],
+                                         'process_starts':process_starts,'diagnostics':str(diagnostics)}))
                     initial=rows[0]
                     if initial.finished_at and 'finished_at' not in turn_view:
                         turn_view.update(status=initial.status,result=initial.result,finished_at=initial.finished_at.isoformat())
