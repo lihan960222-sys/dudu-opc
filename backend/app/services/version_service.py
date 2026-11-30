@@ -234,6 +234,12 @@ async def get_version_info(
     """Returns current version, update status, and command, cached for 1 hour."""
     global _cache
 
+    if (os.environ if environ is None else environ).get("STEWARD_STRICT_OWNER"):
+        # The workstation deploys Dudu commits independently of upstream releases.
+        return VersionInfo(current_version=get_current_version(), commit=get_git_commit(),
+                           latest_version=None, update_available=False, install_kind=detect_install_kind(environ),
+                           update_command="", release_notes_url="")
+
     now = time.time()
     if (
         not force_refresh

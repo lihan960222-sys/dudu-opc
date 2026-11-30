@@ -130,6 +130,13 @@ function WebAppUpdates() {
 
   if (!info) return null;
 
+  if (!info.update_command && !info.release_notes_url) {
+    return <section className="rounded-card border border-line bg-raised p-5">
+      <h3 className="font-semibold">Dudu OPC</h3>
+      <p className="mt-1 text-xs text-muted">{t("generalUi.current", {version: info.commit ?? info.current_version})}</p>
+    </section>;
+  }
+
   const copyCommand = async () => {
     try {
       if (typeof navigator !== "undefined" && navigator.clipboard) {
