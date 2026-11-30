@@ -192,8 +192,8 @@ class Jobs:
                         query=query.where(AgentJob.task_id==args["task_id"])
                     prior=await db.scalar(query.order_by(AgentJob.id.desc()).limit(1))
                     if prior:
-                        carried_tool,previous=await requirement(db,prior)
-                        pin=feishu_assignment.rework_contract(previous,pin,carried_tool,args.get("feishu_delivery"))
+                        carried_tool,previous_pin=await requirement(db,prior)
+                        pin=feishu_assignment.rework_contract(previous_pin,pin,carried_tool,args.get("feishu_delivery"))
                 if pin and pin["action"]=="employee" and not pin.get("expected_tool"):
                     if not carried_tool:
                         pin=feishu_assignment.delivery_contract(pin,args.get("feishu_delivery"),original)
