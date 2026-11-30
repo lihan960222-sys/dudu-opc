@@ -110,3 +110,28 @@ async def test_file_claim_requires_actual_matching_artifact(tmp_path):
     assert (await verify.assess(db,job,turn,check))["state"]=="missing"
     turn.result="BLOCKED: Missing license"
     assert (await verify.assess(db,job,turn,check))=={"state":"blocked","detail":"Missing license"}
+
+
+@pytest.mark.asyncio
+async def test_native_file_delivery_uses_host_readback_after_terminal_write(tmp_path):
+    root = tmp_path / "employee"
+    root.mkdir()
+    artifact = root / "C02.txt"
+    artifact.write_bytes(b"C02\n37+58=95")
+    job = NS(assignee_thread_id=1, assignee_agent_id=8, owner_id="owner", task_id=2)
+    turn = NS(id=9, result="Wrote C02.txt")
+    check = verify.contract({"kind":"files", "files":[{"scope":"task","path":"C02.txt"}]})
+    db = AsyncMock()
+    async def get(model, key):
+        if model == Thread:
+            return NS(workspace_path=str(root), agent_id=8)
+        return NS(role_path=str(root), owner_id="owner", id=8)
+    db.get.side_effect = get
+    db.scalars.return_value = [{"command_receipt":{"root":str(root),"cwd":".",
+        "command":"write the artifact using the native terminal", "status":"completed","exit_code":0}}]
+    result = await verify.assess(db, job, turn, check)
+    assert result["state"] == "files_verified"
+    assert result["evidence"][0]["sha256"] == hashlib.sha256(b"C02\n37+58=95").hexdigest()
+    assert result["evidence"][0]["operation"] == "host_readback"
+    artifact.unlink()
+    assert (await verify.assess(db, job, turn, check))["state"] == "missing"

@@ -253,6 +253,12 @@ async def assess(db,job,turn,check):
                 digest=hashlib.sha256(data).hexdigest()
         except (OSError,ValueError):
             digest=None
+        if project and digest and actual is None:
+            # Native employees may produce files through any tool, including a
+            # terminal. Verify the requested artifact directly instead of requiring
+            # a fileChange event that only the patch tool emits.
+            actual = {"operation":"host_readback", "scope":"role", "root":str(root),
+                      "path":item["path"], "sha256":digest}
         if not actual or not digest or actual["sha256"]!=digest:
             return {"state":"missing","detail":"缺少与当前内容一致的文件回执："+item["scope"]+"/"+item["path"]}
         verified.append(actual)
