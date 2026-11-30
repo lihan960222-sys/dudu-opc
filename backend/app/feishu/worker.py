@@ -71,6 +71,28 @@ class Worker:
         ref = direct_requests.source_reference(self.db,app,message)
         return ref.get("reference_task_id")
 
+    def _quiet_collector(self,role,msg,text):
+        """A collector's private chat is an inbox: record the message, answer nothing."""
+        import json
+        from datetime import UTC, datetime
+        from app.services import employee_runtime
+        employee = role.get("agent_id") if isinstance(role,dict) else None
+        owner = (self.cfg or {}).get("owner_id")
+        if msg.get("chat_type") != "p2p" or type(employee) is not int or not owner:
+            return False
+        try:
+            if not employee_runtime.collector_enabled(owner,employee):
+                return False
+            path = employee_runtime.collector_inbox_path(owner,employee)
+            path.parent.mkdir(parents=True,exist_ok=True)
+        except (OSError,ValueError):
+            return False
+        record = {"at":datetime.now(UTC).isoformat(),"chat_id":msg.get("chat_id"),
+                  "message_id":msg.get("message_id"),"text":text}
+        with path.open("a",encoding="utf-8") as stream:
+            stream.write(json.dumps(record,ensure_ascii=False)+"\n")
+        return True
+
     async def process(self,row):
         from app.db.session import AsyncSessionLocal
         from app.services import feature_tasks
@@ -81,6 +103,11 @@ class Worker:
         if row['app'] != self.cfg['steward']['app_id']:
             role = next((name for name,r in self.cfg['roles'].items() if r.get('app_id')==row['app'] and r.get('owner_open_id')),None)
             if role:
+                if self._quiet_collector(role,msg,text):
+                    with self.db:
+                        self.db.execute("update inbox set state='recorded' where app=? and event=?",
+                                        (row['app'],row['event']))
+                    return
                 await enquiries.answer(self,row,role,msg,text)
             else:
                 with self.db:

@@ -130,6 +130,49 @@ def save_native_shell(owner_id: str, employee_id: int, enabled: bool) -> None:
     write_atomic(path, "true" if enabled else "false")
 
 
+def _collector_path(owner_id: str, employee_id: int) -> Path:
+    if not isinstance(owner_id, str) or not owner_id or type(employee_id) is not int or employee_id < 1:
+        raise ValueError("Invalid employee identity.")
+    owner = hashlib.sha256(owner_id.encode()).hexdigest()
+    path = (settings.SQLITE_FILE.resolve().parent / "employee-settings" / str(employee_id)
+            / f"collector-{owner}.json")
+    if path.resolve() != path:
+        raise BoundaryUnavailable("员工的原生执行设置指向了其他目录，请检查本机数据目录。")
+    return path
+
+
+def collector_enabled(owner_id: str, employee_id: int) -> bool:
+    """Whether this employee is a silent collector: its Feishu DM is an inbox, not a chat."""
+    path = _collector_path(owner_id, employee_id)
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    if (stat.S_ISREG(info.st_mode) and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            and info.st_nlink == 1 and info.st_size <= 8192):
+        value = path.read_bytes().strip()
+        if value in (b"true", b"false"):
+            return value == b"true"
+    raise BoundaryUnavailable("无法识别这名员工的收集设置，请检查本机数据目录。")
+
+
+def save_collector(owner_id: str, employee_id: int, enabled: bool) -> None:
+    if type(enabled) is not bool:
+        raise ValueError("收集设置无效。")
+    from app.services.agent_memory import write_atomic
+    path = _collector_path(owner_id, employee_id)
+    _private_directory(path.parent)
+    write_atomic(path, "true" if enabled else "false")
+
+
+def collector_inbox_path(owner_id: str, employee_id: int) -> Path:
+    """One JSONL file per collector: what the owner sent, kept until a summary reads it."""
+    if not isinstance(owner_id, str) or not owner_id or type(employee_id) is not int or employee_id < 1:
+        raise ValueError("Invalid employee identity.")
+    folder = settings.SQLITE_FILE.resolve().parent / "collector-inbox"
+    return folder / f"{employee_id}.jsonl"
+
+
 def native_allowed(owner_id: str) -> bool:
     """The native tier stays tied to the owner's own interactive machine."""
     return bool(owner_id) and owner_id == settings.STEWARD_STRICT_OWNER
