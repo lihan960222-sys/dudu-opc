@@ -8,6 +8,9 @@ from sqlalchemy import select
 
 from app.db.models import AgentJob, AgentJobEvent, DirectTurnReceipt
 from app.feishu import workspace_access
+from app.core.logging import get_logger
+
+logger = get_logger(__name__)
 
 
 PUBLISH = "feishu_publish_knowledge"
@@ -27,6 +30,15 @@ def configuration():
     if not path and os.getenv("LOCALAPPDATA"):
         path = Path(os.environ["LOCALAPPDATA"]) / "SuparagentSteward" / "feishu.json"
     return workspace_access.load_config(path) if path and Path(path).is_file() else None
+
+
+def optional_configuration():
+    """Discover connected capabilities without making them a native-job prerequisite."""
+    try:
+        return configuration()
+    except (OSError, ValueError, KeyError, sqlite3.Error):
+        logger.exception("optional_employee_feishu_configuration_unavailable")
+        return None
 
 
 def gateway_pin(cfg, key):
@@ -62,7 +74,7 @@ async def referenced_contact(db, cfg, owner, thread, employee, reference, aliase
 
 
 async def resolve(db, owner, lead, thread, turn, employee, *, delivery=None, original="", reference=None, quoted_owner=""):
-    cfg = configuration()
+    cfg = optional_configuration()
     if not cfg or cfg["owner_id"] != owner or cfg["steward"]["agent_id"] != lead:
         return None
     receipt = await db.scalar(select(DirectTurnReceipt).where(DirectTurnReceipt.owner_id==owner,
@@ -75,7 +87,11 @@ async def resolve(db, owner, lead, thread, turn, employee, *, delivery=None, ori
                  if role.get("agent_id") == employee and role.get("app_id")), None)
     if not role:
         return None
-    sources = workspace_access.settings_for(cfg)["history_sources"]
+    try:
+        sources = workspace_access.settings_for(cfg)["history_sources"]
+    except (OSError, ValueError, KeyError, sqlite3.Error):
+        logger.exception("optional_employee_feishu_sources_unavailable", employee=employee)
+        return None
     aliases = [name for name, source in sources.items()
                if source.get("agent_id") == employee and source.get("oauth_app") == role["app_id"]]
     if not aliases and not role.get("feishu_documents") and not role.get("owner_open_id") and delivery not in (
@@ -150,7 +166,7 @@ def document_employees(cfg):
 
 def owner_choices(owner, lead, event_key=None):
     """New owner orders select a delivery. Existing authenticated gateway orders already carry it."""
-    cfg=configuration()
+    cfg=optional_configuration()
     if not cfg or cfg["owner_id"]!=owner or cfg["steward"]["agent_id"]!=lead:
         return (),None
     expected=gateway_pin(cfg,event_key) if event_key else None

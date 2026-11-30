@@ -5,6 +5,13 @@ import pytest
 from app.team import feishu_assignment
 
 
+def test_optional_feishu_configuration_does_not_block_plain_owner_chat(monkeypatch):
+    def unavailable():
+        raise ValueError("Optional employee configuration unavailable")
+    monkeypatch.setattr(feishu_assignment, "configuration", unavailable)
+    assert feishu_assignment.owner_choices("owner", 1) == ((), None)
+
+
 def test_rework_keeps_the_existing_delivery_and_cannot_downgrade_it_to_a_local_report():
     from app.team.service import TeamError
     import pytest
