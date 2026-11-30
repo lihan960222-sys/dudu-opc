@@ -178,11 +178,13 @@ class Jobs:
                 source_turn = holder.requester_turn_id if holder else turn.id
                 original = context.original_text if context else (await db.get(Turn,source_turn)).prompt_text
                 pin = await feishu_assignment.resolve(db,self.rt.owner_id,caller.id,thread.id,source_turn,target,
-                    delivery=feishu_assignment.delivery_choice(args), original=original,
+                    delivery=args.get("feishu_delivery"), original=original,
+                    quoted_owner=(context.quoted_owner or {}).get("text","") if context else "",
                     reference=context.reference_event_key if context else None)
-                if pin and (target != pin["employee"] or reply != "resume"):
+                if pin and (target != pin["employee"] or (pin["action"] != "workspace" and reply != "resume")):
                     raise service.TeamError("feishu_employee", "请把这项飞书工作派给已获该项授权的员工。")
-                if holder and args.get("rework") and not recovery_root:
+                workspace_grant = pin and pin["action"] == "workspace"
+                if holder and args.get("rework") and not recovery_root and (not workspace_grant or automated):
                     from .document_delivery import requirement
                     query=select(AgentJob).where(AgentJob.owner_id==self.rt.owner_id,
                         AgentJob.parent_id==holder.id,AgentJob.assignee_agent_id==target,AgentJob.mode=="work")
@@ -339,8 +341,6 @@ class Jobs:
             await db.flush()
             if review:
                 event(db, job, progress_review.REVIEW, review)
-            if pin:
-                event(db,job,"feishu_assignment",pin)
             if carried_tool:
                 event(db,job,"feishu_delivery_expected",{"tool":carried_tool})
             if scoped_command:
@@ -370,6 +370,11 @@ class Jobs:
                             "named_employees":list(context.named_agent_ids), "quoted_owner":context.quoted_owner})
                 except ValueError as exc:
                     raise service.TeamError('invalid_command', str(exc)) from exc
+            if pin:
+                if pin["action"] == "workspace" and not pin["document_urls"]:
+                    pin["document_urls"] = sorted(await feishu_assignment.delivered_reports(
+                        db, self.rt.owner_id, thread.id, target, job.task_id))
+                event(db,job,"feishu_assignment",pin)
             event(db, job, 'enqueued', {'task_id':job.task_id, 'initiator':caller.id,
                 'target':target, 'objective':job.brief, 'acceptance':job.done_when} if job.task_id else None)
             service.audit(db, team, 'job_enqueued', agent_id=caller.id, thread_id=run.thread_id, job_id=job.id)
@@ -695,12 +700,10 @@ class Jobs:
 
     async def delegate(self, run, args):
         """Hand work to one to four teammates and return receipts at once."""
-        from app.team.feishu_assignment import choice_missing, required_tool
+        from app.team.feishu_assignment import required_tool
         targets = args.get('agent_ids')
         if not isinstance(targets, list) or not 1 <= len(targets) <= 4 or any(type(t) is not int for t in targets) or len(set(targets)) != len(targets):
             return {'error': 'Supply one to four distinct teammate ids in agent_ids.', 'code': 'invalid_input'}
-        if choice_missing(run,args):
-            return {"error":"这次派工还没有选择飞书交付方式。请重新调用 delegate，并在 feishu_delivery 中选择：none（聊天或本地文件）、read（只读聊天记录）、update（增量整理知识库）、restructure（重整现有文档）、read_document 或 edit_document（老板指定的文档）、create_document（新建云文档）。请按老板原话选择，不要就这个问题再问老板。","code":"delivery_choice","allowed":["none","read","update","restructure","read_document","edit_document","create_document"]}
         shared = {k: v for k, v in args.items() if k != 'agent_ids'}
         receipts,accepted = [],[]
         for target in targets:
@@ -716,7 +719,7 @@ class Jobs:
                 receipts.append({'agent_id': target, 'error': str(exc), 'code': exc.code})
         if getattr(run,"steward_owner_turn",False) and (run.delivery_root or run.delivery_errors):
             from app.team.document_delivery import remember_routing
-            await remember_routing(self.rt,run,accepted)
+            await remember_routing(self.rt,run,accepted,required_tool({"action": args.get("feishu_delivery")}))
         self.kick()
         accepted = [r for r in receipts if 'job_id' in r]
         if not accepted:

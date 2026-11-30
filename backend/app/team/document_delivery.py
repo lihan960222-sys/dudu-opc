@@ -17,6 +17,7 @@ from app.team.feishu_assignment import for_job, recorded_assignment, required_to
 
 
 MISSING = "我还没取得这次飞书交付的有效回执。"
+PENDING_DELEGATE = "这次飞书交付尚未取得员工回执。"
 
 
 @dataclass(frozen=True)
@@ -47,8 +48,8 @@ async def requirement(db, job):
     if not tool and pin.get("action")=="employee":
         tool=await db.scalar(select(AgentJobEvent.detail["tool"].as_string()).where(
             AgentJobEvent.job_id==job.id,AgentJobEvent.kind=="feishu_delivery_expected").limit(1))
-    if not tool and pin.get("action")=="employee":
-        # Historical approved work could select a write while executing, without a separate delivery field.
+    if not tool and pin.get("action") in ("employee", "workspace"):
+        # Verify the operation actually attempted, including historical untyped jobs.
         tool = await db.scalar(select(AgentJobEvent.detail["tool"].as_string()).where(
             AgentJobEvent.job_id==job.id, AgentJobEvent.kind.in_(STAGES),
             AgentJobEvent.detail["tool"].as_string().in_(WRITES)).order_by(AgentJobEvent.id.desc()).limit(1))
@@ -224,7 +225,7 @@ async def routing_errors(db, root):
     return errors
 
 
-async def remember_routing(runtime,run,accepted):
+async def remember_routing(runtime,run,accepted,requested_tool=None):
     """Carry unmet parts of one owner request across supervisor restarts and mixed fan-out."""
     async with runtime.session() as db:
         await begin_write(db)
@@ -238,8 +239,15 @@ async def remember_routing(runtime,run,accepted):
         for job in accepted:
             if root and (job.root_id!=root.id or job.parent_id!=root.id):
                 continue
-            tool,_=await requirement(db,job)
+            tool,pin=await requirement(db,job)
             pending.pop((job.assignee_agent_id,"choice"),None)
+            if root and pin.get("action") == "workspace":
+                # The owner's actual request was accepted by this employee. Hints from
+                # earlier delegate calls in this root must not become delivery obligations.
+                for key, message in list(pending.items()):
+                    if key[0] == job.assignee_agent_id and (message == PENDING_DELEGATE or key[1] == requested_tool):
+                        del pending[key]
+                continue
             if tool:
                 pending.pop((job.assignee_agent_id,tool),None)
         run.delivery_errors=pending

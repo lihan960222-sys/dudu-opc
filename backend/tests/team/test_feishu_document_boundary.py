@@ -29,11 +29,11 @@ async def test_ordinary_person_delegation_gets_only_its_own_employee_capability(
             return None
     db=Session()
     pin=await feishu_assignment.resolve(db,"owner",1,10,20,4)
-    assert pin["employee"]==4 and pin["contact"]=="contact" and pin["action"]=="employee"
+    assert pin["employee"]==4 and pin["contact"] is None and pin["action"]=="workspace"
     assert await feishu_assignment.resolve(db,"owner",1,10,20,2) is None
     assert await feishu_assignment.resolve(db,"owner",2,10,20,4) is None
     policies["history_sources"]["other"]={"agent_id":4,"oauth_app":"worker-app"}
-    assert await feishu_assignment.resolve(db,"owner",1,10,20,4) is None
+    assert (await feishu_assignment.resolve(db,"owner",1,10,20,4))["contact"] is None
 
 
 def test_employee_delivery_uses_the_owner_goal_without_keyword_matching():
@@ -80,12 +80,17 @@ async def test_owner_quote_can_disambiguate_only_a_current_employee_contact(monk
 
     assert (await select_scope("第三部分放在一起"))["contact"] == "乙"
     assert (await select_scope("整理甲的记录"))["contact"] == "甲"
-    assert await select_scope("整理甲和乙的记录") is None
+    assert (await select_scope("整理甲和乙的记录"))["contact"] is None
+    async def quoted(text, quote):
+        return (await feishu_assignment.resolve(db, "owner", 1, 10, 20, 4, original=text, quoted_owner=quote))["contact"]
+    assert await quoted("接着整理", "整理乙的记录") == "乙"
+    assert await quoted("这次只看甲", "整理乙的记录") == "甲"
+    assert await quoted("接着整理", "整理甲和乙的记录") is None
     prior.thread_id = 99
-    assert await select_scope("第三部分放在一起") is None
+    assert (await select_scope("第三部分放在一起"))["contact"] is None
     prior.thread_id = 10
     grants.pop("乙")
-    assert await select_scope("第三部分放在一起") is None
+    assert (await select_scope("第三部分放在一起"))["contact"] is None
 
 def test_owner_choices_only_lists_employees_authorized_for_documents(monkeypatch):
     cfg = {"owner_id": "owner", "steward": {"agent_id": 1, "app_id": "lead"},

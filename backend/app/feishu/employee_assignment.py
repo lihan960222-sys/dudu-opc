@@ -16,7 +16,12 @@ async def route(worker, row, msg, text):
     review = history.REVIEW.fullmatch(history.canonical(text))
     linked = document_access.request(text)
     document = documents.is_command(text)
-    if not linked and not document and not (review and review[1]):
+    # The gateway may have recognized a possible knowledge follow-up. In a
+    # bound lead chat the authenticated original still determines the goal.
+    natural_followup = (worker.cfg.get("steward_thread") and not (linked or document or review)
+                        and worker.db.execute("select 1 from history_continuations where app=? and event=? and command is not null",
+                                              (row["app"], row["event"])).fetchone())
+    if not linked and not document and not (review and review[1]) and not natural_followup:
         return False
     cfg, db = worker.cfg, worker.db
     who = cfg["steward"]
@@ -35,6 +40,11 @@ async def route(worker, row, msg, text):
         worker.direct_final(row,"done","老板，我还没绑定工作台里的飞书会话，这次没能派工。会话绑定需要您的管理权限。")
         return True
     raw = json.loads(msg["content"])["text"]
+    # A free-form continuation can combine several outcomes. Only the exact
+    # legacy command suffixes carry a fixed operation; forward other prose intact.
+    if natural_followup or (review and review[5].strip() not in ("", "全部并写入云盘", "全部并重整知识库")):
+        await worker.route_direct(row, msg, raw)
+        return True
     requirement = raw
     contact = title = body = ""
     try:
@@ -54,7 +64,7 @@ async def route(worker, row, msg, text):
             _, employee, _ = await documents.writer(cfg,employee_name)
             action = "create_document"
             first, _, draft = documents.NAMED.sub("",text.strip(),count=1).partition("\n")
-            title = documents.COMMAND.sub("",first,count=1).lstrip("：: ").strip()
+            title = documents.command_title(first)
             if not title or len(title)>200:
                 raise ValueError("文档需要一个 1 到 200 字的标题，您想用什么名字？")
             if draft.strip():

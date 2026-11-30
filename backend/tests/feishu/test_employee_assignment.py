@@ -12,8 +12,9 @@ from types import SimpleNamespace
 @pytest.mark.asyncio
 @pytest.mark.parametrize("text,expected",[
     ("让二狗整理我和李晗的聊天记录","read"),
-    ("请把我和李晗的聊天记录整理成飞书文档","update"),
+    ("请把我和李晗的聊天记录整理成飞书文档",None),
     ("让二狗整理我和李晗的聊天记录 全部并重整知识库","restructure"),
+    ("让二狗整理我和李晗的聊天记录，把确认过的结论补回上次那份报告，保留原来的引用。",None),
     ("写飞书文档 测试标题\n测试正文","create_document"),
     ("让二狗阅读文档 https://tenant.feishu.cn/wiki/node","read_document"),
     ("让二狗修改文档 https://tenant.feishu.cn/docx/doc\n原文：第一段\n改为：第二段","edit_document"),
@@ -40,8 +41,11 @@ async def test_authenticated_assignment_goes_to_lead_never_gateway(tmp_path,monk
         row=db.execute("select * from inbox").fetchone()
         await worker.process(row)
         assignment=db.execute("select * from employee_feishu_assignments").fetchone()
-        assert assignment["employee"]==5 and assignment["action"]==expected
-        assert "delegate" in sent[0] and "5" in sent[0] and len(sent)==1
+        if expected is None:
+            assert assignment is None and sent == [text]
+        else:
+            assert assignment["employee"]==5 and assignment["action"]==expected
+            assert "delegate" in sent[0] and "5" in sent[0] and len(sent)==1
         if expected=="create_document":
             assert assignment["title"]=="测试标题" and assignment["body"]=="测试正文"
             assert "测试正文" not in sent[0]

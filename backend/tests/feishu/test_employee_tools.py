@@ -66,6 +66,23 @@ async def test_pinned_source_and_scope(run):
     assert not calls
 
 
+async def test_workspace_report_uses_verified_resource_without_chat_permission(run, monkeypatch):
+    call,calls,_=run
+    target="https://demo.feishu.cn/docx/report"
+    seen=[]
+    async def read(_client,_identity,_db,_employee,_job,url,offset):
+        seen.append(url)
+        return {"url":url,"complete":True}
+    monkeypatch.setattr(tools.document_access,"read_page",read)
+    opts={"contact":None,"assignment":{"action":"workspace","employee":4,"document_urls":[target]}}
+    assert (await call("feishu_read_document",{"url":target},**opts))["complete"]
+    with pytest.raises(ValueError):
+        await call("feishu_edit_document",{"url":target+"x","body":"text"},**opts)
+    with pytest.raises(ValueError):
+        await call("feishu_read_document",{"url":target+"x"},**opts)
+    assert seen==[target] and not calls
+
+
 @pytest.mark.asyncio
 async def test_general_doc_uses_employee_and_is_idempotent(run):
     call,calls,settings=run

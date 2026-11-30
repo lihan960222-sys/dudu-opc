@@ -410,10 +410,11 @@ class ThreadApprovalGate:
             auto = "denied","recovery_already_attempted"
         if tool=="mcp__team__delegate" and run.steward_owner_turn and not run.recovery_call and isinstance(input,dict):
             from app.team.feishu_assignment import required_tool
+            from app.team.document_delivery import PENDING_DELEGATE
             if requested:=required_tool({"action":input.get("feishu_delivery")}):
                 for target in input.get("agent_ids",[]):
                     if type(target) is int:
-                        run.delivery_errors[target,requested]="这次飞书交付尚未取得员工回执。"
+                        run.delivery_errors[target,requested]=PENDING_DELEGATE
         if auto is None or auto[0] != "denied":
             from app.services import routine_uninterrupted
             routine_auto = await routine_uninterrupted.automatic(runtime, run, tool, input)
@@ -1354,10 +1355,9 @@ class ThreadRuntime:
             run.delivery_choices=delivery_choices
             if run.delivery_choices:
                 ids=", ".join(str(i) for i in run.delivery_choices)
-                note=(f"When delegating work to employee IDs {ids}, include feishu_delivery on the first call. "
-                      "Choose none for a chat or local-only result. A local files, inspection or commands "
-                      "completion check already identifies a local deliverable. For Feishu choose the required "
-                      "operation from the owner's meaning. Ask the owner only if the intended target is ambiguous.")
+                note=(f"Employee IDs {ids} have Feishu connections. Give the employee the owner's goal, "
+                      "intended document and constraints. Continue the same task when revising its output. "
+                      "The employee can choose how to use the connection and verify the result.")
                 ctx.prompt=note+"\n\n"+ctx.prompt
                 ctx.instructions=_with_brief(ctx.instructions,note)
                 ctx.codex_prompt.instructions=_with_brief(ctx.codex_prompt.instructions,note)
@@ -1400,7 +1400,15 @@ class ThreadRuntime:
                             "The host checked this assignment's current user scopes: "+blocker)
                     if original:
                         ctx.codex_prompt.background["owner_feishu_request"] = str(original)
-                    if "feishu_publish_knowledge" in feishu.tools:
+                    if feishu.assignment.get("action") == "workspace":
+                        ctx.codex_prompt.background["task_feishu_documents"] = "\n".join(feishu.assignment.get("document_urls") or ())
+                        ctx.codex_prompt.instructions = _with_brief(ctx.codex_prompt.instructions,
+                            "Use your own Feishu connection. task_feishu_documents contains the owner's document links "
+                            "or verified reports from this task. For a revision, read the original and edit that same "
+                            "document. Choose the steps yourself. Verify the requested changes and report the link. "
+                            "Distinguish an unbound task target, a local restriction and an actual Feishu refusal "
+                            "using the tool result. If there are several plausible originals, ask which one.")
+                    if delivery == "feishu_publish_knowledge" and delivery in feishu.tools:
                         ctx.codex_prompt.instructions = _with_brief(ctx.codex_prompt.instructions,
                             "Use feishu_list_sources to inspect the configured knowledge folder, same-title count "
                             "and publish_action. A confirmed missing document with create_in_bound_folder can be "

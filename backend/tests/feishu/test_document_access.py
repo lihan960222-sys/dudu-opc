@@ -86,3 +86,78 @@ def test_scoped_replace_and_readback(monkeypatch,present):
             assert len(writes)==1
         else:
             assert run()["confirmed"] and run()["confirmed"] and len(writes)==1
+
+
+def test_bound_employee_can_use_designated_document_folder_without_knowledge_task(tmp_path):
+    dest={"tenant_origin":"https://demo.feishu.cn","folder_token":"reports"}
+    cfg={"_access_config_path":str(tmp_path/"feishu.json"),"state_dir":"journal",
+         "roles":{"writer":{"agent_id":4,"app_id":"writer","owner_open_id":"user"}},
+         "document_target":dest,"steward":{"agent_id":1,"tenant_key":"demo"}}
+    assert access.employee_destination(cfg,4)==dest
+    with pytest.raises(ValueError):
+        access.employee_destination(cfg,5)
+    cfg["document_target"]={}
+    with pytest.raises(ValueError,match="写入文件夹"):
+        access.employee_destination(cfg,4)
+
+
+@pytest.mark.asyncio
+async def test_read_witness_tied_to_app_employee_task_and_url(monkeypatch):
+    db=sqlite3.connect(":memory:")
+    identity={"steward":{"app_id":"writer"}}
+    url="https://demo.feishu.cn/docx/report"
+    async def empty(*_):
+        return {"text":"","next_offset":None,"complete":True}
+    monkeypatch.setattr(access,"read",empty)
+    await access.read_page(None,identity,db,4,"job1",url,0)
+    access.require_read(db,identity,4,"job1",url)
+    for app, employee, job, doc in [("other",4,"job1",url),("writer",5,"job1",url),
+                                   ("writer",4,"job2",url),("writer",4,"job1",url+"2")]:
+        with pytest.raises(ValueError,match="请先"):
+            access.require_read(db,{"steward":{"app_id":app}},employee,job,doc)
+
+
+def test_edit_report_in_place_preserves_heading_and_formatting(monkeypatch):
+    db=sqlite3.connect(":memory:")
+    identity={"steward":{"app_id":"writer"}}
+    url="https://demo.feishu.cn/docx/doc"
+    dest={"folder_token":"folder","tenant_origin":"https://demo.feishu.cn"}
+    monkeypatch.setattr(access.knowledge_document,"target",lambda *_:(dest,"知识库"))
+    monkeypatch.setattr(access.documents,"user_headers",lambda *_a,**_kw:{})
+    def run_text(text,style):
+        return {"text_run":{"content":text,"text_element_style":style}}
+    heading={"block_id":"h","parent_id":"doc","block_type":5,"heading3":{"elements":[run_text("实现",{"bold":True})]}}
+    source=run_text("来源",{"link":{"url":"https://example.org"}})
+    item={"block_id":"l","parent_id":"doc","block_type":12,"bullet":{"elements":[run_text("旧原理",{"italic":True}),source]}}
+    blocks={"h":heading,"l":item}
+    writes=[]
+    def send(req):
+        last=req.url.path.split("/")[-1]
+        if last=="files":
+            data={"files":[{"type":"docx","token":"doc","parent_token":"folder"}]}
+        elif last=="doc":
+            data={"document":{"revision_id":3+len(writes)}}
+        elif last=="children":
+            data={"items":list(blocks.values())}
+        else:
+            block=blocks[last]
+            if req.method=="PATCH":
+                assert int(req.url.params["document_revision_id"])==3+len(writes)
+                writes.append(last)
+                block["heading3" if last=="h" else "bullet"]["elements"]=json.loads(req.content)["update_text_elements"]["elements"]
+            data={"block":block}
+        return httpx.Response(200,json={"code":0,"data":data})
+    with httpx.Client(transport=httpx.MockTransport(send)) as client:
+        def edit(old,new):
+            return access.append({},4,identity,db,client,"job",url,f"原文：{old}\n改为：{new}")
+        for old,new in [("实现","计算方法"),("旧原理来源","新原理来源")]:
+            assert edit(old,new)["confirmed"] and edit(old,new)["confirmed"]
+        assert writes==["h","l"]
+        assert heading["heading3"]["elements"]==[run_text("计算方法",{"bold":True})]
+        assert item["bullet"]["elements"]==[run_text("新原理",{"italic":True}),source]
+        item["bullet"]["elements"][0]["text_run"]["content"]="他人修改"
+        with pytest.raises(ValueError,match="他人修改"):
+            edit("旧原理来源","新原理来源")
+        heading["heading3"]["elements"][0]["text_run"]["text_element_style"]={}
+        with pytest.raises(ValueError,match="样式"):
+            edit("实现","计算方法")

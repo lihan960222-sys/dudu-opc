@@ -12,10 +12,14 @@ from . import documents, history, knowledge_citations, workspace_access
 from .publisher import API, PlatformError, checked
 
 
+class NoKnowledgeTask(ValueError):
+    pass
+
+
 def target(cfg, employee, alias=None):
     path = Path(cfg["_access_config_path"]).parent / "employee-settings" / str(employee) / "knowledge-task.json"
     if not path.is_file():
-        raise ValueError("员工还没有配置知识库任务。")
+        raise NoKnowledgeTask("员工还没有配置知识库任务。")
     task = json.loads(path.read_text("utf-8-sig"))
     if alias and (task["contact"] != alias or task["initial_range"] != "all_available"):
         raise ValueError("请核对知识库的联系人和整理范围。")

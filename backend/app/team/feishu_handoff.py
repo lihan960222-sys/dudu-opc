@@ -91,6 +91,18 @@ def _distinct_instruction(tool, previous, current):
         current.get("weekly") and previous.get("weekly") and previous["weekly"] != current["weekly"])
 
 
+async def _fresh_owner_revision(db, previous_job, job, proof):
+    """Separate a later human revision from another attempt at the same instruction."""
+    if proof.get("action") != "workspace" or not proof.get("document_urls"):
+        return False
+    rows = await db.execute(select(AgentJobEvent.job_id, AgentJobEvent.detail)
+        .where(AgentJobEvent.kind == "owner_request", AgentJobEvent.job_id.in_((previous_job, job.id))))
+    turns = {job_id: detail.get("turn_id") for job_id, detail in rows
+             if detail.get("thread_id") == job.requester_thread_id}
+    old, new = turns.get(previous_job), turns.get(job.id)
+    return type(old) is int and type(new) is int and old < new and new == proof.get("owner_turn_id")
+
+
 async def reserve(db, rt, run, scope, name, operation):
     """Serialize write admission with correction, and record the attempt before any network operation."""
     from app.services.feature_tasks import assignment_current
@@ -132,7 +144,8 @@ async def reserve(db, rt, run, scope, name, operation):
                 detail={"employee":previous.employee,"tool":previous.tool,"operation":previous.operation}))
             reconciled = previous.confirmed = True
         if previous.confirmed and previous.tool == name and not _distinct_instruction(name, source, fresh.assignment):
-            repeated = True
+            if name != "feishu_edit_document" or not await _fresh_owner_revision(db, previous.job_id, job, fresh.assignment):
+                repeated = True
     if unknown or repeated:
         if reconciled:
             await db.commit()

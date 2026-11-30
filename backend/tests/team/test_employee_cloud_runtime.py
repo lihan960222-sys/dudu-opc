@@ -4,6 +4,24 @@ from app.feishu import knowledge_revision as revision
 from app.team import feishu_tools_bridge as bridge, policy
 
 
+def test_workspace_capabilities_follow_employee_grants_without_a_contact(monkeypatch):
+    from app.feishu import document_access
+    monkeypatch.setattr(document_access, "employee_destination", lambda *_: {"folder_token":"folder"})
+    monkeypatch.setattr(bridge.owner_oauth, "employee_config", lambda *_: {"_employee_oauth":True,"steward":{"app_id":"bot"}})
+    actions = {"doc":True,"folder":True,"history":True,"delete":True}
+    monkeypatch.setattr(bridge.owner_oauth, "status", lambda *_: {"actions":actions})
+    monkeypatch.setattr(bridge.workspace_access, "settings_for", lambda *_: {"history_sources":{},"allow_codex_summary":True})
+    proof = {"employee":4,"action":"workspace","runtime_vendor":"openai"}
+    _, names = bridge.configured({},4,proof)
+    assert set(names) == {"feishu_list_sources","feishu_read_document","feishu_edit_document","feishu_create_document"}
+    actions["folder"] = False
+    limited,names = bridge.configured({},4,proof)
+    assert set(names) == {"feishu_list_sources","feishu_read_document"}
+    assert limited["resource_limits"]
+    actions["folder"] = True
+    assert set(bridge.configured({},4,{**proof,"read_only":True})[1]) == set(names)
+
+
 def test_authorized_employee_can_choose_how_to_deliver(monkeypatch):
     identity = {"_employee_oauth": True, "steward": {"app_id": "worker"}}
     monkeypatch.setattr(bridge.owner_oauth, "employee_config", lambda *_: identity)

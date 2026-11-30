@@ -1,11 +1,11 @@
-"""Feishu delivery is only required from the employee authorized for documents."""
+"""An owner delegates a goal; the employee receives only its own Feishu resources."""
 from sqlalchemy import select
 
 from app.core.config import settings
 from app.db.models import Agent, AgentJob
 from app.services.provider_adapter import TurnOutcome
 from tests.services.thread_harness import cleanup, owner, sessions, wait_until  # noqa: F401
-from tests.team.test_delegation import team, turns_of  # noqa: F401
+from tests.team.test_delegation import lead_script, team  # noqa: F401
 
 
 async def _role_paths(sessions, tmp_path, *agents):
@@ -40,61 +40,44 @@ def _configure(monkeypatch, tmp_path, rt, lead, roles, sources):
     return cfg
 
 
-async def test_feishu_turn_returns_missing_delivery_to_the_lead(team, sessions, monkeypatch, tmp_path):
+async def test_employee_can_choose_tools_without_a_feishu_delivery_label(team, sessions, monkeypatch, tmp_path):
+    from app.db.models import AgentJobEvent
+    from app.team.feishu_assignment import delivered_reports, recorded_assignment
     rt, engine, lead, employee, _ = team
-    _configure(
-        monkeypatch, tmp_path, rt, lead,
-        {"二狗": {"agent_id": employee.id, "app_id": "employee"}},
-        {"李晗": {"agent_id": employee.id, "oauth_app": "employee"}},
-    )
-    chat = await rt.create_thread(agent_id=lead.id)
-    result = {}
-
-    async def steward(ctx, sink, gate):
-        run = rt._runs[ctx.turn_id]
-        assert run.delivery_choices == (employee.id,)
-        result.update(await rt.team_jobs.delegate(
-            run,
-            {"agent_ids": [employee.id], "brief": "整理和李晗的聊天记录"},
-        ))
-        return TurnOutcome("succeeded", result="我先确认这次飞书交付。")
-
-    engine.handlers[chat.id] = steward
-    await rt.send_turn(chat.id, "整理和李晗的聊天记录", direct_event_key="event-1")
-    await wait_until(lambda: result)
-    assert result["code"] == "delivery_choice"
-    assert "none" in result["allowed"] and "create_document" in result["allowed"]
-    async with sessions() as db:
-        assert await db.scalar(select(AgentJob.id).where(AgentJob.owner_id == rt.owner_id)) is None
-    await wait_until(lambda: not rt._runs)
-    assert (await turns_of(sessions, chat.id))[-1].result == "我先确认这次飞书交付。"
-
-
-async def test_retry_with_a_delivery_choice_delivers_after_the_lead_corrects_itself(team, sessions, monkeypatch, tmp_path):
-    rt, engine, lead, employee, _ = team
-    _configure(
-        monkeypatch, tmp_path, rt, lead,
-        {"二狗": {"agent_id": employee.id, "app_id": "employee"}},
-        {"李晗": {"agent_id": employee.id, "oauth_app": "employee"}},
-    )
+    _configure(monkeypatch, tmp_path, rt, lead,
+        {"employee": {"agent_id": employee.id, "app_id": "employee"}},
+        {"contact": {"agent_id": employee.id, "oauth_app": "employee"}})
     await _role_paths(sessions, tmp_path, employee)
     chat = await rt.create_thread(agent_id=lead.id)
-    first, second = {}, {}
-
-    async def steward(ctx, sink, gate):
-        run = rt._runs[ctx.turn_id]
-        first.update(await rt.team_jobs.delegate(
-            run, {"agent_ids": [employee.id], "brief": "整理和李晗的聊天记录"}))
-        second.update(await rt.team_jobs.delegate(
-            run, {"agent_ids": [employee.id], "brief": "整理和李晗的聊天记录", "project": "验收项目",
-                  "done_when": "整理完成", "feishu_delivery": "read"}))
-        return TurnOutcome("succeeded", result="我先按本地资料整理。")
-
-    engine.handlers[chat.id] = steward
-    await rt.send_turn(chat.id, "整理和李晗的聊天记录", direct_event_key="event-2")
-    await wait_until(lambda: second)
-    assert first["code"] == "delivery_choice"
-    assert second["receipts"][0].get("status") == "assigned", second
+    result = {}
+    async def steward(run):
+        from app.team.document_delivery import PENDING_DELEGATE
+        # A model may change its classification before submitting the goal.
+        run.delivery_errors[employee.id, "feishu_create_document"] = PENDING_DELEGATE
+        result.update(await rt.team_jobs.delegate(run, {
+            "agent_ids": [employee.id], "brief": "Read from contact", "project": "Demo", "done_when": "Summarize"}))
+        result["pending"] = dict(run.delivery_errors)
+    calls = lead_script(rt, engine, chat, steward)
+    await rt.send_turn(chat.id, "Read from contact", direct_event_key="event-1")
+    await wait_until(lambda: result)
+    receipt, = result["receipts"]
+    assert receipt["status"] == "assigned"
+    assert result["pending"] == {}
+    await wait_until(lambda: len(calls) == 2 and not rt._runs and not rt.notices.tasks)
+    async with sessions() as db:
+        proof = await recorded_assignment(db, receipt["job_id"])
+        assert proof["action"] == "workspace" and proof["contact"] == "contact"
+        assert "expected_tool" not in proof and proof["document_urls"] == []
+        job = await db.get(AgentJob, receipt["job_id"])
+        link = "https://example.feishu.cn/docx/FirstReport"
+        db.add(AgentJobEvent(job_id=job.id, kind="feishu_delivered", detail={
+            "tool":"feishu_create_document", "employee":employee.id, "epoch":job.assignment_epoch,
+            "result":{"url":link}}))
+        await db.flush()
+        # A continuation can use the actual report even if the owner did not paste its URL again.
+        assert await delivered_reports(db,rt.owner_id,chat.id,employee.id,job.task_id) == {link}
+        assert not await delivered_reports(db,rt.owner_id,chat.id,lead.id,job.task_id)
+        assert not await delivered_reports(db,rt.owner_id,chat.id,employee.id,job.task_id+1)
 
 
 async def test_feishu_window_does_not_require_delivery_for_other_employees(team, sessions, monkeypatch, tmp_path):
@@ -151,7 +134,7 @@ async def test_web_owner_turn_does_not_require_delivery_for_document_employee(te
     await wait_until(lambda: result)
     assert result["receipts"][0].get("status") == "assigned", result
 
-def test_delegate_schema_requires_an_explicit_delivery():
+def test_delegate_schema_accepts_the_goal_without_a_delivery_label():
     from app.team.mcp_server import TOOLS
     delegate = next(tool for tool in TOOLS if tool["name"] == "delegate")
-    assert "feishu_delivery" in delegate["inputSchema"]["required"]
+    assert "feishu_delivery" not in delegate["inputSchema"]["required"]

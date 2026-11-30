@@ -12,7 +12,7 @@ from .publisher import API, checked
 
 ARGUMENTS={
     "feishu_delete_document":set(),
-    "feishu_edit_document":{"old_text","new_text","body"},
+    "feishu_edit_document":{"old_text","new_text","body","url"},
     "feishu_read_document":{"url","offset"},
     "feishu_list_sources":set(),
     "feishu_read_history":{"offset","limit"},
@@ -54,9 +54,9 @@ def create_document(cfg,employee,identity,db,client,invocation_id,title,body):
         raise ValueError("请提供文档标题（最多 200 字）及正文。")
     title=title.strip()
     children=documents.blocks(body) if body else []
-    destination,_=knowledge_document.target(cfg,employee)
+    destination=document_access.employee_destination(cfg,employee)
     def headers():
-        if knowledge_document.target(cfg,employee)[0]!=destination:
+        if document_access.employee_destination(cfg,employee)!=destination:
             raise ValueError("目标文件夹已变更，请重新派工。")
         return documents.user_headers(identity,required=documents.SCOPES | {document_access.FOLDER_SCOPE})
     auth=headers()
@@ -146,6 +146,12 @@ async def execute(cfg,employee_id,name,arguments,*,owner_id,journal_db,client,al
     identity=employee_config(cfg,employee_id)
     if not identity.get("_employee_oauth"):
         raise ValueError("员工飞书应用尚未绑定。")
+    proof = assignment or {}
+    workspace = proof.get("action") == "workspace"
+    if proof.get("read_only") and name in ("feishu_create_document", "feishu_edit_document",
+                                          "feishu_delete_document", "feishu_publish_knowledge"):
+        raise ValueError("本次任务只读。")
+    targets = proof.get("document_urls", ()) if workspace else ()
     retry_scope=(assignment or {}).get("_retry_resource")
     if retry_scope and name not in {"feishu_list_sources","feishu_read_history","feishu_read_message",
                                     "feishu_read_document","feishu_publish_knowledge"}:
@@ -157,9 +163,16 @@ async def execute(cfg,employee_id,name,arguments,*,owner_id,journal_db,client,al
         return create_document(cfg,employee_id,identity,journal_db,client,invocation_id,
                                arguments.get("title"),arguments.get("body",""))
     if name=="feishu_edit_document":
-        if not assignment or assignment.get("action")!="edit_document":
+        if not workspace and proof.get("action")!="edit_document":
             raise ValueError("此派工未指定编辑目标。")
-        body=assignment.get("body") or ""
+        target = proof.get("target_url") or (targets[0] if len(targets) == 1 else None)
+        requested = arguments.get("url", target)
+        if not requested or (requested not in targets if workspace else requested != target):
+            raise ValueError("请从本次任务已确认的报告中选择编辑目标。")
+        if workspace:
+            document_access.require_read(journal_db,identity,employee_id,invocation_id,requested)
+        arguments = {k:v for k,v in arguments.items() if k != "url"}
+        body=proof.get("body") or ""
         if arguments:
             if body:
                 raise ValueError("原派工已提供正文，本次使用原稿。")
@@ -170,7 +183,13 @@ async def execute(cfg,employee_id,name,arguments,*,owner_id,journal_db,client,al
             else:
                 raise ValueError("请提供原段落和新段落，或提供需追加的正文。")
         return document_access.append(cfg,employee_id,identity,journal_db,client,invocation_id,
-                                      assignment.get("target_url",""),body)
+                                      requested,body)
+    if workspace and name=="feishu_read_document":
+        target = arguments.get("url") or (targets[0] if len(targets) == 1 else None)
+        if target and target in targets:
+            return await document_access.read_page(client,identity,journal_db,employee_id,invocation_id,target,arguments.get("offset",0))
+        if not contact:
+            raise ValueError("Dudu 尚未取得这份文档与当前任务的关联，未向飞书发送请求。可用 feishu_list_sources 查看当前任务的原件。")
     if name=="feishu_read_document" and assignment and assignment.get("action") in ("read_document","edit_document","delete_document"):
         target=assignment.get("target_url","")
         if not target or arguments.get("url",target)!=target:
@@ -197,8 +216,15 @@ async def execute(cfg,employee_id,name,arguments,*,owner_id,journal_db,client,al
         return dest,title,row
     if name=="feishu_list_sources":
         result={"contacts":list(sources)}
+        if workspace:
+            result["document_urls"] = list(targets)
+            result["available_tools"] = sorted(allowed_actions)
+            result["limits"] = proof.get("resource_limits", [])
+            if "feishu_read_history" not in allowed_actions:
+                result["contacts"] = []
+                return result
         proof = assignment or {}
-        knowledge_scope = proof.get("action", "employee") in ("employee", "update", "restructure") and (
+        knowledge_scope = proof.get("action", "employee") in ("employee", "update", "restructure", "workspace") and (
             proof.get("expected_tool") != "feishu_read_history")
         if knowledge_scope and contact in sources and (
                 "feishu_publish_knowledge" in allowed_actions or "feishu_read_document" in allowed_actions):
@@ -250,11 +276,11 @@ async def execute(cfg,employee_id,name,arguments,*,owner_id,journal_db,client,al
             dest,_,binding=known_document()
             doc=binding[0] if binding else None
             if not doc or url!=dest["tenant_origin"]+"/docx/"+doc:
-                raise ValueError("只能读取此员工的知识库或本次聊天中已核对的链接。")
+                raise ValueError("这份文档没有出现在本次任务的原件、已核对的聊天链接或知识库中。请核对链接的来源。本次读取请求还没发给飞书。")
         return await document_access.read_page(client,identity,journal_db,employee_id,invocation_id,url,arguments.get("offset",0))
     if name=="feishu_publish_knowledge":
         if assignment and (assignment.get("read_only") or assignment.get("expected_tool")=="feishu_read_history"
-                           or assignment.get("action") not in ("employee","update","restructure")):
+                           or assignment.get("action") not in ("employee","update","restructure","workspace")):
             raise ValueError("原派工没有授权写入知识库。")
         worker=SimpleNamespace(cfg=cfg,db=journal_db,pub=SimpleNamespace(http=client))
         instructions=""

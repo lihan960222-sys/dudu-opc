@@ -9,7 +9,7 @@ from .publisher import API, checked
 from .routing import enqueue
 from .workspace_access import settings_for
 
-COMMAND = re.compile(r'^(?:请(?:帮我)?|帮我)?(?:写|新建|创建)(?:一篇|一份)?飞书文档(?=$|[\s：:])')
+COMMAND = re.compile(r'^(?:请(?:帮我)?|帮我)?(?:写|新建|创建)(?:一篇|一份)?飞书文档(?=$|[\s：:]|[，,]\s*标题为《)')
 NAMED = re.compile(r'^(?:请)?(?:让|叫)([\w·.\-]{1,40}?)(?=(?:写|新建|创建)(?:一篇|一份)?飞书文档)')
 TOKEN = re.compile(r'[A-Za-z0-9]{1,128}')
 SCOPES = {'docx:document:create', 'docx:document:write_only'}
@@ -24,6 +24,12 @@ def user_headers(cfg, *, required):
 
 def is_command(text):
     return bool(COMMAND.match(NAMED.sub('',text.strip(),count=1)))
+
+
+def command_title(line):
+    tail = COMMAND.sub('', line, count=1).lstrip('：: ').strip()
+    titled = re.match(r'^[，,]\s*标题为《([^》]+)》', tail)
+    return titled[1] if titled else tail
 
 
 def blocks(body):
@@ -128,7 +134,7 @@ async def handle(worker, row, msg, text):
         return True
     folder, origin = target['folder_token'], target['tenant_origin']
     first, _, draft = text.strip().partition('\n')
-    title = COMMAND.sub('', first, count=1).lstrip('：: ').strip()
+    title = command_title(first)
     if not title or len(title) > 200:
         finish(worker, row, GUIDE + ' 标题最多 200 个字符。')
         return True

@@ -61,7 +61,7 @@ async def referenced_contact(db, cfg, owner, thread, employee, reference, aliase
     return next(iter(contacts)) if len(contacts) == 1 else None
 
 
-async def resolve(db, owner, lead, thread, turn, employee, *, delivery=None, original="", reference=None):
+async def resolve(db, owner, lead, thread, turn, employee, *, delivery=None, original="", reference=None, quoted_owner=""):
     cfg = configuration()
     if not cfg or cfg["owner_id"] != owner or cfg["steward"]["agent_id"] != lead:
         return None
@@ -71,33 +71,30 @@ async def resolve(db, owner, lead, thread, turn, employee, *, delivery=None, ori
         pin = gateway_pin(cfg,receipt.event_key)
         if pin:
             return {key:pin[key] for key in ("app","event","event_key","employee","contact","action","original","target_url") if key in pin}
-    if delivery=="none":
+    role = next((role for role in cfg.get("roles", {}).values()
+                 if role.get("agent_id") == employee and role.get("app_id")), None)
+    if not role:
         return None
-    # A human-originated work order also inherits the employee's configured
-    # contact when the lead delegates it without any special channel command.
     sources = workspace_access.settings_for(cfg)["history_sources"]
-    aliases = [name for name,src in sources.items() if src.get("agent_id")==employee
-               and src.get("oauth_app") and any(role.get("agent_id")==employee and
-               role.get("app_id")==src["oauth_app"] for role in cfg.get("roles",{}).values())]
-    named=[name for name in aliases if name and name in (original or "")]
-    contact=named[0] if len(named)==1 else None
-    if delivery in ("create_document","edit_document","read_document"):
-        if not any(role.get("agent_id")==employee and role.get("app_id") for role in cfg.get("roles",{}).values()):
-            return None
-        # A document-only instruction does not implicitly authorize reading a person's chat.
-        if len(named)>1:
-            return None
-    elif contact is None:
-        if len(named)>1:
-            return None
-        if reference:
-            contact = await referenced_contact(db, cfg, owner, thread, employee, reference, aliases)
-        elif len(aliases) == 1:
-            contact = aliases[0]
-        if contact is None:
-            return None
-    return {"app":cfg["steward"]["app_id"],"event":f"employee-{turn}-{employee}",
-            "employee":employee,"contact":contact,"action":"employee"}
+    aliases = [name for name, source in sources.items()
+               if source.get("agent_id") == employee and source.get("oauth_app") == role["app_id"]]
+    if not aliases and not role.get("feishu_documents") and not role.get("owner_open_id") and delivery not in (
+            "create_document", "read_document", "edit_document"):
+        return None
+    named = [alias for alias in aliases if alias and alias in original]
+    if not named and quoted_owner:
+        named = [alias for alias in aliases if alias and alias in quoted_owner]
+    contact = named[0] if len(named) == 1 else None
+    if not named and reference:
+        contact = await referenced_contact(db, cfg, owner, thread, employee, reference, aliases)
+    from app.feishu.document_access import urls
+    from app.team.document_delivery import document_url
+    def owner_documents(text):
+        return [url for url in urls(text) if document_url(url, wiki=True)]
+    return {"app":cfg["steward"]["app_id"], "event":f"employee-{turn}-{employee}",
+            "employee":employee, "owner_turn_id":turn, "original":original, "contact":contact, "action":"workspace",
+            "document_urls":owner_documents(original) or owner_documents(quoted_owner),
+            "read_only":delivery in ("read", "read_document")}
 
 
 async def recorded_assignment(db, job_id):
@@ -166,18 +163,6 @@ def owner_choices(owner, lead, event_key=None):
     return choices,expected
 
 
-def delivery_choice(args):
-    choice=args.get("feishu_delivery")
-    if choice is None and isinstance(check:=args.get("completion_check"),dict):
-        if check.get("kind") in ("files","inspection","commands"):
-            return "none"
-    return choice
-
-
-def choice_missing(run,args):
-    targets=args.get("agent_ids")
-    return (isinstance(targets,list) and args.get("mode","work")=="work" and delivery_choice(args) is None and
-            any(target in getattr(run,"delivery_choices",()) for target in targets))
 
 
 def rework_contract(previous, current, tool, choice):
@@ -191,6 +176,19 @@ def rework_contract(previous, current, tool, choice):
             (choice is not None and required_tool({"action":choice})!=tool)):
         raise TeamError("changed_delivery","返工需要沿用原飞书目标和交付要求。")
     return previous
+
+
+async def delivered_reports(db, owner, thread, employee, task):
+    """Use verified deliveries in this exact task, never links from generated chat."""
+    from app.team.document_delivery import document_url
+    if not task:
+        return set()
+    rows = await db.scalars(select(AgentJobEvent.detail).join(AgentJob, AgentJob.id == AgentJobEvent.job_id)
+        .where(AgentJob.owner_id == owner, AgentJob.requester_thread_id == thread,
+               AgentJob.task_id == task, AgentJob.assignee_agent_id == employee,
+               AgentJobEvent.kind == "feishu_delivered"))
+    return {url for row in rows if row.get("tool") in ("feishu_create_document", "feishu_edit_document")
+            and document_url(url := (row.get("result") or {}).get("url"), wiki=True)}
 
 
 def delivery_contract(pin, delivery, original):

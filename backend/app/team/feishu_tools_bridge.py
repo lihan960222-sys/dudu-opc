@@ -9,7 +9,7 @@ import httpx
 from sqlalchemy import select
 
 from app.db.models import AgentJob, Turn
-from app.feishu import employee_tools, knowledge_document, owner_oauth, workspace_access
+from app.feishu import document_access, employee_tools, knowledge_document, owner_oauth, workspace_access
 from app.feishu.publisher import PlatformError
 from app.team import service
 from app.team.feishu_assignment import PUBLISH, WRITE_ACTIONS
@@ -46,6 +46,48 @@ def configured(cfg, employee, proof):
     if not identity.get("_employee_oauth"):
         return None
     action = proof["action"]
+    if action == "workspace":
+        # Tools describe the employee's live capabilities. A specific resource is
+        # resolved again when the employee calls one; it cannot be granted by tool input.
+        policy = workspace_access.settings_for(cfg)
+        tools = ["feishu_list_sources"]
+        can_read_doc = actions.get("doc") or "docx:document:readonly" in status.get("scopes", ())
+        if can_read_doc:
+            tools.append("feishu_read_document")
+        contact = proof.get("contact")
+        source = policy["history_sources"].get(contact)
+        can_read_history = (actions.get("history") and source and source.get("agent_id") == employee
+                            and source.get("oauth_app") == identity["steward"]["app_id"]
+                            and proof.get("runtime_vendor")
+                            and workspace_access.permits_model(policy, (employee,None,None,None), proof))
+        if can_read_history:
+            tools.extend(("feishu_read_history", "feishu_read_message"))
+        limits = []
+        if not proof.get("read_only") and actions.get("doc") and actions.get("folder"):
+            try:
+                document_access.employee_destination(cfg, employee)
+            except (KeyError, ValueError, OSError):
+                limits.append("Dudu 尚未取得可用的文档写入文件夹。")
+            else:
+                tools.extend(("feishu_create_document", "feishu_edit_document"))
+            if can_read_history and "feishu_create_document" in tools:
+                try:
+                    knowledge_document.target(cfg, employee, contact)
+                except (KeyError, ValueError, OSError):
+                    pass
+                else:
+                    tools.append(PUBLISH)
+        if proof.get("read_only"):
+            limits.append("本轮为只读任务。")
+        if not can_read_doc:
+            limits.append("员工登录尚缺读取飞书文档的用户授权。")
+        if not actions.get("doc"):
+            limits.append("员工登录尚缺文档写入所需的用户授权。")
+        if not actions.get("folder"):
+            limits.append("员工登录尚缺核对写入文件夹的用户授权。")
+        if contact and not can_read_history:
+            limits.append("本轮未获该联系人的聊天读取和模型处理授权。")
+        return {**proof, "resource_limits": limits}, tuple(tools)
     direct_read = ("feishu_read_document",) if proof.get("target_url") and (
         actions.get("doc") or "docx:document:readonly" in status.get("scopes", ())) else ()
     folder_blocker = {**proof, "delivery_blocker":"请为员工授权核对云盘文件夹（space:document:retrieve）。"}
@@ -80,7 +122,7 @@ def configured(cfg, employee, proof):
             return doc_blocker(), tuple(tools)
         if not actions.get("folder"):
             return folder_blocker, tuple(tools)
-        knowledge_document.target(cfg, employee)
+        document_access.employee_destination(cfg, employee)
         return proof, (*tools,"feishu_create_document")
     settings = workspace_access.settings_for(cfg)
     contacts = [alias for alias, source in settings["history_sources"].items()
@@ -151,6 +193,14 @@ async def grant(db, owner, run, team):
             if not proof:
                 return None
         proof = {**proof, "runtime_vendor": getattr(run.ctx, "model_vendor", None) or "unconfirmed"}
+        if proof.get("action") == "workspace":
+            from app.db.models import AgentJobEvent
+            from app.team.document_delivery import document_url
+            created = await db.scalars(select(AgentJobEvent.detail).where(
+                AgentJobEvent.job_id == job.id, AgentJobEvent.kind == "feishu_delivered",
+                AgentJobEvent.detail["tool"].as_string() == "feishu_create_document"))
+            own_outputs = {url for row in created if document_url(url := (row.get("result") or {}).get("url"))}
+            proof["document_urls"] = sorted(set(proof.get("document_urls", ())) | own_outputs)
         if run.ctx.approval_mode == "plan":
             proof["read_only"] = True
         scoped = configured(cfg, run.agent_id, proof)
@@ -213,7 +263,7 @@ async def execute(rt, run, name, args):
     read_target={}
     if name=="feishu_read_document" and isinstance(args,dict):
         from app.team.document_delivery import target_hash
-        url=proof.get("target_url") or args.get("url")
+        url=args.get("url") or proof.get("target_url")
         if isinstance(url,str) and url:
             read_target={"target_hash":target_hash(url)}
     if not scoped_write:
@@ -256,16 +306,18 @@ async def execute(rt, run, name, args):
         raise service.TeamError(code,detail) from None
     receipt = None
     action = proof["action"]
-    if action=="read_document" and name=="feishu_read_document" and result.get("complete"):
+    if action in ("read_document", "workspace") and name=="feishu_read_document" and result.get("complete"):
         receipt={"url":result["url"]}
     elif name=="feishu_read_document" and result.get("complete"):
         await record(rt, job_id, run, name, "feishu_read_verified", **read_target)
     logical_tool=name
-    if action in ("read","employee") and name in ("feishu_read_history","feishu_read_message") and result.get("source_complete"):
+    if action in ("read","employee","workspace") and name in ("feishu_read_history","feishu_read_message") and result.get("source_complete"):
         receipt = {"messages_read": result["total"]}
         logical_tool="feishu_read_history"
     # Older employee assignments can publish knowledge without an explicit delivery action.
     expected_write = PUBLISH if action == "employee" else WRITE_ACTIONS.get(action)
+    if action == "workspace" and name in (PUBLISH, "feishu_edit_document", "feishu_create_document"):
+        expected_write = name
     if name == expected_write and result.get("confirmed"):
         receipt = {"deleted":True} if action=="delete_document" else {"url": result["url"]}
         if result.get("message"):
