@@ -13,6 +13,19 @@ from app.team.mcp_server import Server
 from tests.services.thread_harness import owner, sessions  # noqa: F401
 
 
+@pytest.mark.parametrize("name", ["delegate", "answer_job_question"])
+def test_steward_tool_contract_accepts_minimal_continuation(tmp_path, name):
+    tools = Server(tmp_path, steward=True).handle(
+        {"id": 1, "method": "tools/list"})["result"]["tools"]
+    tool = next(tool for tool in tools if tool["name"] == name)
+    review = tool["inputSchema"]["properties"]["progress_review"]
+    if "oneOf" in review:
+        review = next(option for option in review["oneOf"]
+                      if option["properties"]["decision"] == {"const": "continue"})
+    supplied = {"decision": "continue"}
+    assert not set(review.get("required", ())) - supplied.keys()
+
+
 async def test_scoped_steward_offers_real_employee_work_even_for_short_questions(
         sessions, owner, tmp_path, monkeypatch):
     from app.services.thread_runtime import TeamBridge

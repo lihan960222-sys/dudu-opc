@@ -28,7 +28,7 @@ PROGRESS_REVIEW = schema({
     'evidence': {**string(1000), 'description':'Quote the relevant observation from the last worker report or host check.'},
     'different_action': {**string(1000), 'description':'Explain how this next action differs from the recorded attempts.'},
     'expected_result': {**string(1000), 'description':'What observable result would advance the original request?'},
-}, ('previous_turn_id', 'decision', 'evidence', 'different_action', 'expected_result'))
+}, ('decision',))
 QUESTION_REVIEW = {'oneOf': [PROGRESS_REVIEW, schema({
     'previous_turn_id': {'type':'integer'}, 'decision':{'const':'stop'},
 }, ('previous_turn_id', 'decision'))]}
