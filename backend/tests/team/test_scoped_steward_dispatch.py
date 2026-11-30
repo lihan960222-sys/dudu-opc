@@ -70,6 +70,28 @@ def test_steward_file_scope_follows_explicit_owner_working_folder():
     assert requested_output_check(check, "写入任务目录下的 Dudu实机测试/C02.txt") == check
 
 
+@pytest.mark.parametrize("text", ["请新建一个任务，与工单 #999 无关。", "不是继续工单 #999，请新建一个任务。",
+                                  "这次别并到工单 #999，另开新任务。", "独立于工单 #999，新建一个任务。"])
+async def test_explicitly_unrelated_task_number_does_not_redirect_new_work(sessions, owner, text):
+    from app.services.assignment_context import resolve_assignment_context
+    async with sessions() as db:
+        lead = await agent_store.create_agent(db, owner_id=owner, name="Lead", make_lead=True)
+        chat = await thread_store.create_thread(db, owner_id=owner, agent_id=lead.id, provider="codex")
+        turn = await thread_store.start_turn(db, chat.id, text, origin="person")
+        assert (await resolve_assignment_context(db, owner, turn.id)).reference_task_ids == ()
+
+
+async def test_positive_task_reference_still_requires_an_existing_owner_task(sessions, owner):
+    from app.services.assignment_context import resolve_assignment_context
+    async with sessions() as db:
+        lead = await agent_store.create_agent(db, owner_id=owner, name="Lead", make_lead=True)
+        chat = await thread_store.create_thread(db, owner_id=owner, agent_id=lead.id, provider="codex")
+        turn = await thread_store.start_turn(db, chat.id, "请继续工单 #999。", origin="person")
+        with pytest.raises(service.TeamError) as error:
+            await resolve_assignment_context(db, owner, turn.id)
+        assert error.value.code == "assignment_reference_scope"
+
+
 @pytest.mark.parametrize("move_to_task_folder", [False, True])
 async def test_followup_preserves_owner_file_location_until_owner_changes_it(sessions, owner, tmp_path, monkeypatch, move_to_task_folder):
     from app.db.models import AgentJobEvent

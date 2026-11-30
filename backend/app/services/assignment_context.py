@@ -145,7 +145,14 @@ async def resolve_assignment_context(db, owner_id, turn_id):
     if not ids:
         first = text.strip().splitlines()[0] if text.strip() else ""
         first = re.sub(r"https?://[^\s<>，。；、！]+", "", first, flags=re.I)
-        ids = [int(v) for v in re.findall(r"(?:任务\s*#?\s*|工单\s*#?\s*|\btask\s*#\s*|(?<![a-z0-9_/.:?&=-])#)(\d+)(?![\da-z_])", first, re.I)]
+        for match in re.finditer(r"(?:任务\s*#?\s*|工单\s*#?\s*|\btask\s*#\s*|(?<![a-z0-9_/.:?&=-])#)(\d+)(?![\da-z_])", first, re.I):
+            before, after = first[max(0,match.start()-24):match.start()], first[match.end():]
+            unrelated = (re.search(r"(?:与|和|跟)[^，。；;]{0,8}$", before)
+                         and re.match(r"\s*(?:完全)?(?:无关|不相关|没关系)", after))
+            excluded = re.search(r"(?:(?:不要|别)[^，。；;]{0,8}(?:并到|并入|合并到|沿用|继续|续办)"
+                                 r"|独立于|(?:不是|并非)(?:要)?(?:继续|续办)?)\s*$", before)
+            if not unrelated and not excluded:
+                ids.append(int(match[1]))
     if ids:
         query = select(WorkItem.id).join(FeatureScope, FeatureScope.task_id == WorkItem.id).where(
             WorkItem.owner_id == owner_id, WorkItem.id.in_(ids))
