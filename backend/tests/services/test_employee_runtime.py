@@ -331,3 +331,60 @@ def test_employee_desktop_shell_inherits_windows_profile_and_keeps_codex_private
     broker = desktop.process_environment()
     assert broker["USERPROFILE"] == broker["CODEX_HOME"] == str(desktop.profile)
     assert str(tools) not in broker["PATH"].split(os.pathsep)
+
+
+def test_native_tier_keeps_the_owner_environment_without_any_profile(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from app.services import employee_runtime
+
+    project = employee_project(tmp_path, monkeypatch)
+    native = replace(project, native_shell=True)
+    source = {"PATH": os.pathsep.join([r"C:\Windows\system32", r"C:\Users\lihan\AppData\Local\Programs"]),
+              "LOCALAPPDATA": r"C:\Users\lihan\AppData\Local",
+              "APPDATA": r"C:\Users\lihan\AppData\Roaming",
+              "USERPROFILE": r"C:\Users\lihan",
+              "TEMP": r"C:\Users\lihan\AppData\Local\Temp",
+              "HTTP_PROXY": "http://127.0.0.1:7897",
+              "DEEPSEEK_API_KEY": "secret",
+              "SUPARAGENT_EMPLOYEE_RUNTIME_ROOT": "secret",
+              "OPENAI_API_KEY": "provider-key"}
+    env = native.process_environment(source)
+    assert env["LOCALAPPDATA"] == source["LOCALAPPDATA"]
+    assert env["APPDATA"] == source["APPDATA"]
+    assert env["USERPROFILE"] == source["USERPROFILE"]
+    assert env["TEMP"] == source["TEMP"]
+    assert env["PATH"] == source["PATH"]
+    assert env["HTTP_PROXY"] == "http://127.0.0.1:7897"
+    assert "DEEPSEEK_API_KEY" not in env and "SUPARAGENT_EMPLOYEE_RUNTIME_ROOT" not in env
+    assert Path(env["CODEX_HOME"]) == native.profile == Path(env["CODEX_SQLITE_HOME"])
+    options = native.cli_options()[1::2]
+    assert 'shell_environment_policy.inherit="all"' in options
+    assert not any(option.startswith(("windows.sandbox", "permissions.", "default_permissions"))
+                   for option in options)
+    assert native.permission_name.startswith("employee-native-")
+    assert native.permission_name == replace(native, task_id=99).permission_name
+    assert native.permission_name != replace(native, writable=False).permission_name
+    assert 'shell_environment_policy.inherit="core"' in project.cli_options()[1::2]
+    assert any(option.startswith("windows.sandbox") for option in project.cli_options()[1::2])
+
+
+def test_native_tier_is_opt_in_and_keeps_the_v2_settings_file_untouched(tmp_path, monkeypatch):
+    from app.services import employee_runtime
+
+    project = employee_project(tmp_path, monkeypatch)
+    owner, employee = project.owner_id, project.employee_id
+    assert employee_runtime.native_shell_enabled(owner, employee) is False
+    assert not employee_runtime.native_allowed(owner)
+    employee_runtime.save_terminal_settings(owner, employee, employee_runtime.TerminalSettings(True))
+    before = employee_runtime._terminal_preference_path(owner, employee).read_bytes()
+    employee_runtime.save_native_shell(owner, employee, True)
+    assert employee_runtime.native_shell_enabled(owner, employee) is True
+    assert employee_runtime._terminal_preference_path(owner, employee).read_bytes() == before
+    with pytest.raises(employee_runtime.BoundaryUnavailable):
+        employee_runtime.resolve_project_runtime(
+            SimpleNamespace(id=employee, owner_id=owner, role_path=str(project.root),
+                            approval_mode="accept_edits", team_workspaces_readable=True),
+            SimpleNamespace(id=5, owner_id=owner, agent_id=employee),
+            approval_mode="accept_edits", model_vendor="openai", assignment_epoch=2)
+    employee_runtime.save_native_shell(owner, employee, False)
+    assert employee_runtime.native_shell_enabled(owner, employee) is False

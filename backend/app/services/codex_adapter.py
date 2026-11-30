@@ -907,8 +907,13 @@ class _CodexTurn:
             "sandbox": self.policy.sandbox,
         }
         if self.project:
-            del common["sandbox"]
-            common.update(permissions=self.project.permission_name, runtimeWorkspaceRoots=[str(self.workspace)])
+            if getattr(self.project, "native_shell", False):
+                # Native tier: no permission profile at all; the engine keeps the owner's token.
+                common["sandbox"] = "danger-full-access"
+                common["runtimeWorkspaceRoots"] = [str(self.workspace)]
+            else:
+                del common["sandbox"]
+                common.update(permissions=self.project.permission_name, runtimeWorkspaceRoots=[str(self.workspace)])
         if self.ctx.model:
             common["model"] = self.ctx.model
         instructions = native_prompt.instructions if native_prompt else self.ctx.instructions
@@ -932,7 +937,8 @@ class _CodexTurn:
                         "For a colleague's directory, look up its registered path in team.employee_capabilities. "
                         "When requesting approval explain in the owner's language what you want to do, "
                         "what it affects and why the task needs it.")
-                if getattr(self.project, "local_workstation", False) and os.name == "nt" and self.tools:
+                if (getattr(self.project, "local_workstation", False) and os.name == "nt" and self.tools
+                        and not getattr(self.project, "native_shell", False)):
                     note += (" Run Windows project commands and applications in the desktop environment. In PowerShell "
                              "start commands that use desktop application settings with "
                              "$env:LOCALAPPDATA=$env:DUDU_WINDOWS_LOCALAPPDATA; before launching the application. "
@@ -1102,11 +1108,17 @@ class _CodexTurn:
         if self.project:
             expected_provider = DEEPSEEK_PROVIDER if self.deepseek_key else "openai"
             profile = started.get("activePermissionProfile") if isinstance(started, dict) else None
+            sandbox = started.get("sandbox") if isinstance(started, dict) else None
+            sandbox_type = sandbox.get("type") if isinstance(sandbox, dict) else None
             if (not isinstance(thread, dict) or started.get("modelProvider") != expected_provider
                     or started.get("model") != self.ctx.model or not isinstance(started.get("model"), str)):
                 return self._failed("引擎未确认员工所选的供应商和模型。", "provider_mismatch")
             self.model = started["model"]
-            if (not isinstance(profile, dict) or profile.get("id") != self.project.permission_name
+            if getattr(self.project, "native_shell", False):
+                isolated = profile in (None, {}) and sandbox_type == "dangerFullAccess"
+            else:
+                isolated = isinstance(profile, dict) and profile.get("id") == self.project.permission_name
+            if (not isolated
                     or started.get("approvalPolicy") != self.policy.approval
                     or started.get("approvalsReviewer") != self.policy.reviewer
                     or not _private_workspace_matches(started, self.project, not self.tools)
@@ -1173,8 +1185,11 @@ class _CodexTurn:
             "sandboxPolicy": {"type": self.policy.sandbox_type},
         }
         if self.project:
-            del turn_params["sandboxPolicy"]
-            turn_params["permissions"] = self.project.permission_name
+            if getattr(self.project, "native_shell", False):
+                turn_params["sandboxPolicy"] = {"type": "dangerFullAccess"}
+            else:
+                del turn_params["sandboxPolicy"]
+                turn_params["permissions"] = self.project.permission_name
             if not await self.ctx.bind_native_session(self._common()["provider_state"]):
                 return self._failed("派工或会话绑定已变更，本轮未执行。", "project_binding_changed",
                                     session_state=None, provider_state=None)

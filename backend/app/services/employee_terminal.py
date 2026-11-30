@@ -98,8 +98,11 @@ async def execute(run, args, check, *, scope=None):
         command[0] = str(system_cmd)
     permission = run.project.check_permission_name if scope else (
         run.project.reviewed_permission_name if getattr(run.project, "local_workstation", False) else run.project.permission_name)
-    params = {"command": command, "cwd": str(cwd), "permissionProfile": permission,
+    native = bool(getattr(run.project, "native_shell", False))
+    params = {"command": command, "cwd": str(cwd),
               "timeoutMs": max(1, int(budget * 1000)), "outputBytesCap": 32_768, "processId": process_id}
+    if not native:
+        params["permissionProfile"] = permission
     if run.ctx.aborted or run.sink.lost:
         raise ValueError("派工已停止，命令没有启动。")
     if not await run._emit("tool.started", {"call_id":process_id,"name":"Bash","summary":display[:200],
@@ -110,7 +113,7 @@ async def execute(run, args, check, *, scope=None):
             raise ValueError("派工已结束，命令没有启动。")
         guard = employee_check_review.pinned(run.project, scope["job"], args, scope) if scope else nullcontext()
         with guard:
-            if scope:
+            if scope and not native:
                 profiles = await run.rpc.request("permissionProfile/list", {"cwd": str(cwd)}, timeout=min(budget, 10))
                 configured = profiles.get("data") if isinstance(profiles, dict) else None
                 if not isinstance(configured, list) or not any(isinstance(item, dict) and item.get("id") == permission

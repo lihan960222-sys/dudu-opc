@@ -93,6 +93,49 @@ def terminal_settings(owner_id: str, employee_id: int) -> TerminalSettings:
     raise BoundaryUnavailable("无法识别这名员工的项目终端设置，请检查本机数据目录。")
 
 
+def _native_preference_path(owner_id: str, employee_id: int) -> Path:
+    if not isinstance(owner_id, str) or not owner_id or type(employee_id) is not int or employee_id < 1:
+        raise ValueError("Invalid employee identity.")
+    owner = hashlib.sha256(owner_id.encode()).hexdigest()
+    path = (settings.SQLITE_FILE.resolve().parent / "employee-settings" / str(employee_id)
+            / f"native-shell-{owner}.json")
+    if path.resolve() != path:
+        raise BoundaryUnavailable("员工的原生执行设置指向了其他目录，请检查本机数据目录。")
+    return path
+
+
+def native_shell_enabled(owner_id: str, employee_id: int) -> bool:
+    """Whether this employee runs in the owner's own environment (no sandbox profile)."""
+    path = _native_preference_path(owner_id, employee_id)
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    if (stat.S_ISREG(info.st_mode) and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            and info.st_nlink == 1 and info.st_size <= 8192):
+        value = path.read_bytes().strip()
+        if value in (b"true", b"false"):
+            return value == b"true"
+    raise BoundaryUnavailable("无法识别这名员工的原生执行设置，请检查本机数据目录。")
+
+
+def save_native_shell(owner_id: str, employee_id: int, enabled: bool) -> None:
+    if type(enabled) is not bool:
+        raise ValueError("原生执行设置无效。")
+    from app.services.agent_memory import write_atomic
+    path = _native_preference_path(owner_id, employee_id)
+    if not enabled:
+        path.unlink(missing_ok=True)
+        return
+    _private_directory(path.parent)
+    write_atomic(path, "true")
+
+
+def native_allowed(owner_id: str) -> bool:
+    """The native tier stays tied to the owner's own interactive machine."""
+    return bool(owner_id) and owner_id == settings.STEWARD_STRICT_OWNER
+
+
 def native_enabled(owner_id: str, employee_id: int) -> bool:
     return terminal_settings(owner_id, employee_id).enabled
 
@@ -235,6 +278,25 @@ def _profile_environment(home: Path, source, tool_directories) -> dict[str, str]
     return env
 
 
+_NATIVE_ENV_SECRETS = frozenset({
+    "DEEPSEEK_API_KEY", "TOKEN_ENCRYPTION_KEYS", "SECRET_KEY", "DATABASE_URL", "SQLITE_PATH",
+})
+
+
+def _native_environment(home: Path, source=None) -> dict[str, str]:
+    """The environment the owner's own shell would inherit, unchanged.
+
+    A native employee sees the same LOCALAPPDATA, APPDATA, USERPROFILE, PATH, proxy and
+    license variables as a terminal the owner opened. Only this application's own
+    secrets are withheld; no profile path is substituted and nothing is rewritten.
+    """
+    source = os.environ if source is None else source
+    env = {key: value for key, value in source.items()
+           if key.upper() not in _NATIVE_ENV_SECRETS and not key.upper().startswith("SUPARAGENT_")}
+    env["CODEX_HOME"] = env["CODEX_SQLITE_HOME"] = str(_private_directory(home))
+    return env
+
+
 def _python_installation(base: Path, version: str | None = None):
     base = checked_root(base)
     validate_configured_location(base)
@@ -345,6 +407,7 @@ class ProjectRuntime:
 
     local_workstation: bool = False
     pinned_files: tuple[Path, ...] = ()
+    native_shell: bool = False
 
     @property
     def scratch(self) -> Path:
@@ -381,6 +444,10 @@ class ProjectRuntime:
     @property
     def permission_name(self) -> str:
         # A changed grant cannot reuse a stale process configuration.
+        if self.native_shell:
+            # No filesystem profile is applied; the name only identifies the grant in records.
+            payload = json.dumps(["native", str(self.root), self.writable, self.outbound_network])
+            return "employee-native-" + hashlib.sha256(payload.encode()).hexdigest()[:24]
         if self.local_workstation or self.pinned_files:
             payload = json.dumps([self._filesystem(), self._filesystem(check=True), self.writable,
                                   self.outbound_network, self.local_workstation])
@@ -397,6 +464,8 @@ class ProjectRuntime:
                 and set(self.external_reads).issubset(map(Path, read_folders)))
 
     def process_environment(self, source=None) -> dict[str, str]:
+        if self.native_shell:
+            return _native_environment(self.profile, source)
         directories = (str(executable.parent) for _, executable, _ in self.installed_tools)
         env = _profile_environment(self.profile, source, directories)
         if self.local_workstation:
@@ -565,20 +634,26 @@ class ProjectRuntime:
         # Additional review can narrow an operation without changing the normal
         # thread's named permissions. Neither profile can grant external access.
         config = {
-            "windows.sandbox": '"mxc"',
-            "default_permissions": json.dumps(self.permission_name),
-            f"permissions.{self.permission_name}.filesystem": self._filesystem(),
-            f"permissions.{self.permission_name}.network.enabled": "true" if self.outbound_network else "false",
             "cli_auth_credentials_store": '"file"',
             "projects": "{" + json.dumps(str(self.root), ensure_ascii=False) + '={trust_level="untrusted"}}',
             "project_root_markers": "[]",
             "features.hooks": "false", "features.multi_agent": "false", "features.multi_agent_v2": "false",
             "features.plugins": "false", "features.apps": "false", "features.code_mode": "false",
-            "shell_environment_policy.inherit": '"core"',
-            "shell_environment_policy.set.NoDefaultCurrentDirectoryInExePath": '"1"',
+            "shell_environment_policy.inherit": '"all"' if self.native_shell else '"core"',
             "allow_login_shell": "false",
             "analytics.enabled": "false", "check_for_update_on_startup": "false",
         }
+        if self.native_shell:
+            # Native tier: no container sandbox and no filesystem profile. The engine and
+            # every command it runs keep the owner's own token and environment.
+            return [part for key, value in config.items() for part in ("-c", f"{key}={value}")]
+        config.update({
+            "windows.sandbox": '"mxc"',
+            "default_permissions": json.dumps(self.permission_name),
+            f"permissions.{self.permission_name}.filesystem": self._filesystem(),
+            f"permissions.{self.permission_name}.network.enabled": "true" if self.outbound_network else "false",
+            "shell_environment_policy.set.NoDefaultCurrentDirectoryInExePath": '"1"',
+        })
         if self.local_workstation:
             if os.name == "nt":
                 for key, value in self._workstation_shell_environment().items():
@@ -614,6 +689,12 @@ class ProjectRuntime:
         check_service_executable(exe, (self.root, *self.readable_roots, *self.employee_folders))
 
     def check_start(self, exe: Path) -> None:
+        if self.native_shell:
+            # No sandbox to verify; the owner's own ordinary token is the only requirement.
+            if reason := host_exec.employee_host_blocker():
+                raise BoundaryUnavailable(reason, unsupported=True)
+            self.check_executable(exe)
+            return
         if sys.platform != "win32":
             raise BoundaryUnavailable("员工原生终端目前需要 Windows MXC。", unsupported=True)
         if reason := host_exec.employee_host_blocker():
@@ -727,10 +808,14 @@ def resolve_project_runtime(agent, task, *, approval_mode, readable_roots=(),
     writable = approval_mode in writable_modes and agent.approval_mode in writable_modes
     profile = profile_dir(agent.owner_id, agent.id, model_vendor)
     choice = terminal_settings(agent.owner_id, agent.id)
+    native_shell = native_shell_enabled(agent.owner_id, agent.id)
+    if native_shell and not native_allowed(agent.owner_id):
+        raise BoundaryUnavailable("原生执行档只在本机所有者自己的工作站可用。")
     choice.validate((root, *peers, *protected_roots))
     from app.services import shared_library
     pins = shared_library.project_files(agent.owner_id, root)
     return ProjectRuntime(agent.owner_id, agent.id, task.id, assignment_epoch,
                           model_vendor, root, writable, peers,
                           _installed_tools(root, protected_roots, workstation=workstation), tuple(protected_roots), profile,
-                          tuple(map(Path, choice.read_folders)), choice.outbound_network, workstation, pins)
+                          tuple(map(Path, choice.read_folders)), choice.outbound_network, workstation, pins,
+                          native_shell)

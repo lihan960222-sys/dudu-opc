@@ -56,6 +56,7 @@ class ProjectTerminalSetting(BaseModel):
     enabled: StrictBool
     read_folders: list[str] | None = Field(None, max_length=32)
     outbound_network: StrictBool | None = None
+    native: StrictBool | None = None
 
     model_config = {"extra": "forbid"}
 
@@ -71,11 +72,12 @@ async def _terminal_employee(db, owner, agent_id, *, lock=False):
     return agent
 
 
-def _terminal_response(owner, choice):
+def _terminal_response(owner, choice, native):
     from app.core.config import settings
     workstation = bool(owner and owner == settings.STEWARD_STRICT_OWNER)
     return {"enabled": choice.enabled, "read_folders": choice.read_folders,
-            "outbound_network": choice.outbound_network, "local_workstation": workstation}
+            "outbound_network": choice.outbound_network, "native": native,
+            "local_workstation": workstation}
 
 
 @router.get("/{agent_id}/project-terminal", dependencies=[Depends(signed_in_owner_browser)])
@@ -85,9 +87,10 @@ async def project_terminal_status(agent_id: int, rt: ThreadRuntime = Depends(get
         await _terminal_employee(db, rt.owner_id, agent_id)
     try:
         choice = employee_runtime.terminal_settings(rt.owner_id, agent_id)
+        native = employee_runtime.native_shell_enabled(rt.owner_id, agent_id)
     except (ValueError, OSError) as exc:
         raise HTTPException(409, str(exc)) from None
-    return JSONResponse(_terminal_response(rt.owner_id, choice), headers={"Cache-Control": "no-store"})
+    return JSONResponse(_terminal_response(rt.owner_id, choice, native), headers={"Cache-Control": "no-store"})
 
 
 @router.put("/{agent_id}/project-terminal", dependencies=[Depends(signed_in_owner_browser)])
@@ -100,6 +103,10 @@ async def set_project_terminal(agent_id: int, choice: ProjectTerminalSetting, rt
         agent = await _terminal_employee(db, rt.owner_id, agent_id, lock=True)
         try:
             current = employee_runtime.terminal_settings(rt.owner_id, agent_id)
+            current_native = employee_runtime.native_shell_enabled(rt.owner_id, agent_id)
+            requested_native = current_native if choice.native is None else choice.native
+            if requested_native and (not choice.enabled or not employee_runtime.native_allowed(rt.owner_id)):
+                raise HTTPException(422, "原生执行档只在本机所有者开启项目终端后可用。")
             updated = employee_runtime.TerminalSettings(choice.enabled,
                 current.read_folders if choice.read_folders is None else tuple(dict.fromkeys(p.strip() for p in choice.read_folders)),
                 current.outbound_network if choice.outbound_network is None else choice.outbound_network)
@@ -125,10 +132,12 @@ async def set_project_terminal(agent_id: int, choice: ProjectTerminalSetting, rt
                 directory = await team_workspaces.load(db, None)
                 updated.validate(directory.protected_roots)
             employee_runtime.save_terminal_settings(rt.owner_id, agent_id, updated)
+            if requested_native != current_native:
+                employee_runtime.save_native_shell(rt.owner_id, agent_id, requested_native)
         except (ValueError, OSError) as exc:
             raise HTTPException(422, str(exc)) from None
         await db.commit()
-    return _terminal_response(rt.owner_id, updated)
+    return _terminal_response(rt.owner_id, updated, requested_native)
 
 
 @router.patch("/{agent_id}/staffing", dependencies=[Depends(owner_browser)])

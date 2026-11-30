@@ -142,7 +142,8 @@ async def test_workstation_network_requires_explicit_owner_opt_in(sessions, owne
     async with client_for(app) as client:
         endpoint = f"/api/v1/staff/{agent.id}/project-terminal"
         assert (await client.get(endpoint)).json() == {"enabled":True, "local_workstation":True,
-                                                        "read_folders":[], "outbound_network":False}
+                                                        "read_folders":[], "outbound_network":False,
+                                                        "native":False}
         saved = employee_runtime._terminal_preference_path(owner, agent.id)
         saved.parent.mkdir(parents=True, exist_ok=True)
         saved.write_text('{"enabled":true,"read_folders":[],"outbound_network":true}')
@@ -152,4 +153,10 @@ async def test_workstation_network_requires_explicit_owner_opt_in(sessions, owne
             assert changed.status_code == 200, changed.text
             assert (await client.get(endpoint)).json()["outbound_network"] is granted
         assert (await client.put(endpoint, json={"enabled": True, "read_folders":[str(tmp_path)]})).status_code == 422
+        assert (await client.put(endpoint, json={"enabled": True, "native": True})).json()["native"] is True
+        assert (await client.get(endpoint)).json()["native"] is True
+        assert (await client.put(endpoint, json={"enabled": False, "native": True})).status_code == 422
+        monkeypatch.setattr(settings, "STEWARD_STRICT_OWNER", "another-owner")
+        assert (await client.put(endpoint, json={"enabled": True, "native": True})).status_code == 422
+        monkeypatch.setattr(settings, "STEWARD_STRICT_OWNER", owner)
     assert (await get_team(rt))["local_workstation"]
