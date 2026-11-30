@@ -220,7 +220,11 @@ class Publisher:
                 with self.db:
                     self.db.execute("insert or replace into steward_reply_files values(?,?)",
                                     (row["id"], reply["data"]["message_id"]))
-            data["content"] = json.dumps({"text":steward_reply.preview(body["text"], attached=bool(sent))}, ensure_ascii=False)
+            if body.get("verbatim"):
+                text = body["text"] if len(body["text"]) <= steward_reply.LIMIT else "老板，完整派工内容见附件。"
+            else:
+                text = steward_reply.preview(body["text"], attached=bool(sent))
+            data["content"] = json.dumps({"text":text}, ensure_ascii=False)
         response = self.http.post(url,params=params,json=data,headers=self.headers(role))
         if (kind == "interactive" and body.get("approval_display") and response.status_code in (200, 400)
                 and response.json().get("code") == 230099):

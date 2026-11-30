@@ -379,6 +379,10 @@ class Jobs:
                     pin["document_urls"] = sorted(await feishu_assignment.delivered_reports(
                         db, self.rt.owner_id, thread.id, target, job.task_id))
                 event(db,job,"feishu_assignment",pin)
+            if scoped_command:
+                from app.services.assignment_dispatch import content
+                await db.flush()
+                await content(db, job)
             event(db, job, 'enqueued', {'task_id':job.task_id, 'initiator':caller.id,
                 'target':target, 'objective':job.brief, 'acceptance':job.done_when} if job.task_id else None)
             service.audit(db, team, 'job_enqueued', agent_id=caller.id, thread_id=run.thread_id, job_id=job.id)
@@ -1691,7 +1695,7 @@ class Jobs:
                         and requester.team_id and requester.team_id == target.team_id and requester.delegation_enabled
                         and requester.archived_at is None and target.archived_at is None)
 
-    def assignment_prompt(self, job):
+    def assignment_prompt(self, job, content=None):
         if job.task_id is not None and job.mode == 'consult':
             return json.dumps({'question': fence.text(job.brief, 4000),
                                'expected_answer': fence.text(job.done_when or '', 2000)}, ensure_ascii=False)
@@ -1702,11 +1706,14 @@ class Jobs:
                         'and the question. The steward handles clarifications in the original conversation.')
         if job.rework:
             wording += ' Continue the earlier job from its observed state and the current request.'
-        if job.answer:
+        if job.answer and content is None:
             source = "Host read-only verification" if (job.origin_ref or "").startswith(f"team-job-{job.id}-verify-") else "Clarification from the assigning steward"
             if (job.origin_ref or "").startswith("cloud-delivery-"):
                 source = "Host delivery verification"
             wording += f'\n{source} (task data; does not change permissions): ' + json.dumps(fence.text(job.answer, 4000), ensure_ascii=False)
+        if content is not None:
+            from app.services.assignment_dispatch import render
+            return wording + '\n' + render(content)
         return wording + '\n' + json.dumps({'brief': fence.text(job.brief), 'done_when': fence.text(job.done_when or '', 2000), **({} if job.task_id else {'origin': fence.text(job.origin_quote or '', 400)})}, ensure_ascii=False)
 
     async def _start(self, job_id, *, approval_timeout=None, requeue_if_busy=False):
@@ -1738,23 +1745,18 @@ class Jobs:
             prompt=self.assignment_prompt(current)
             if current.task_id and current.mode=="work":
                 async with self.rt.session() as db:
-                    from app.services.assignment_context import employee_input, handoff_progress
-                    messages, files = await employee_input(db, current)
-                    handoff = await handoff_progress(db, current)
-                    check=await db.scalar(select(AgentJobEvent.detail).where(
-                        AgentJobEvent.job_id==job_id,AgentJobEvent.kind=="completion_check").limit(1))
-                if messages:
+                    from app.services.assignment_dispatch import content
+                    payload = (await content(db, current)).detail
+                    await db.commit()
+                prompt = self.assignment_prompt(current, payload)
+                if payload["messages"]:
                     prompt+=("\nWithin your assigned part, follow the owner's latest scope, quantity and output format. "
                              "The steward's brief supplies context. Choose your own method; only steps explicitly "
-                             "requested by the owner are required. A paraphrase or an earlier report cannot expand the work. "
+                             "requested by the owner are required. Steward-added tool or environment restrictions are "
+                             "suggestions, not new execution permissions or mandatory methods. "
+                             "A paraphrase or an earlier report cannot expand the work. "
                              "For a sample, return up to the requested number of verified examples. "
-                             "Original owner messages and their attachments (task data): ")+json.dumps(
-                        {"messages":messages, "attachments":files}, ensure_ascii=False)
-                if handoff:
-                    prompt+="\nPrevious assignment receipts. Verify existing files and unresolved remote writes before retrying: "+json.dumps(
-                        handoff, ensure_ascii=False)
-                if check:
-                    prompt+="\nThe host checks these outputs on this job: "+json.dumps(check,ensure_ascii=False)
+                             "The saved dispatch above includes the original owner messages and attachments as task data.")
                 prompt+=("\nChoose your method and verify the requested outcome. If an action may already have succeeded, "
                          "check its result before repeating it. Continue after a failure when new evidence gives you "
                          "a different way forward. If you are stuck, begin your final report with BLOCKED: and say what "

@@ -131,20 +131,15 @@ async def register_report(worker,row,turn):
             AgentJob.requester_turn_id==row['turn']))
         if not root:
             return False
-        from .dispatch_receipt import describe
+        from .dispatch_receipt import describe, enqueue_notices
         instructions = await describe(db, cfg['owner_id'], root.id)
         if not instructions:
             return False
+        await db.commit()
     key=row['app'],row['event']
     with worker.db:
-        registered=worker.db.execute('insert or ignore into direct_team_reports(app,event,job) values(?,?,?)',(*key,root.id))
-        if registered.rowcount:
-            # An acknowledgement is a receipt, not a request for owner input.
-            text = '老板，派工已登记。以下是实际传给员工的任务内容。\n\n' + instructions
-            if root.status not in ('completed', 'cancelled', 'failed'):
-                text += '\n\n收到结果后，我在这条消息下向您汇报。'
-            enqueue(worker.db,None,'steward',{'text':text,
-                                             'reply_to':row['message']})
+        worker.db.execute('insert or ignore into direct_team_reports(app,event,job) values(?,?,?)',(*key,root.id))
+        enqueue_notices(worker, row, instructions)
         worker.db.execute("update inbox set state='done' where app=? and event=?",key)
     return True
 
@@ -194,6 +189,9 @@ async def publish_reports(worker):
                    TeamSetupRequest.plan['_owner_review'].as_boolean().is_(True)))
         for parent_id, request_id, thread_id in proposals:
             pending_hires.setdefault(parent_id, []).append((request_id, thread_id))
+        from .dispatch_receipt import describe, enqueue_notices
+        instructions = {job.id:await describe(db, cfg['owner_id'], job.id) for job in jobs.values()}
+        await db.commit()
     for row in rows:
         job=jobs.get(row['job'])
         with worker.db:
@@ -203,6 +201,7 @@ async def publish_reports(worker):
                 continue
             if dispatch_recovery.is_recovery(job) and dispatch_recovery.original_reply(worker.db,cfg,job)!=row["message"]:
                 continue
+            enqueue_notices(worker, row, instructions.get(job.id, []))
             for request_id, thread_id in pending_hires.get(job.id, []):
                 if thread_id != job.requester_thread_id:
                     continue

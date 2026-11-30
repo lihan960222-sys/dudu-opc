@@ -7,7 +7,7 @@ import pytest
 
 from app.db import session
 from app.db.models import AgentJob, AgentJobEvent
-from app.feishu.lead_chat import register_report
+from app.feishu.lead_chat import publish_reports, register_report
 from app.feishu.routing import journal
 from app.feishu.worker import Worker
 from app.services import agent_store, thread_store
@@ -60,5 +60,44 @@ async def test_receipt_shows_owner_words_and_actual_employee_brief_once(
             assert brief in sent["text"]
             assert "返回核对结果" in sent["text"]
             assert "Jensen" in sent["text"]
+            assert sent["verbatim"] is True
+            if root_status == "waiting":
+                # A later rework must be visible even though the root was registered earlier.
+                async with sessions() as db:
+                    retry = AgentJob(owner_id=owner, kind="job", mode="work", reply="resume", status="queued",
+                        parent_id=root.id, root_id=root.id, requester_agent_id=lead.id,
+                        assignee_agent_id=employee.id, requester_thread_id=chat.id,
+                        requester_turn_id=turn.id, brief="返工补充：再核对一次。", brief_hash="retry")
+                    db.add(retry)
+                    await db.commit()
+                store.execute("insert into direct_turns(app,event,thread,turn) values(?,?,?,?)",
+                              ("lead","event",chat.id,turn.id))
+                store.commit()
+                await publish_reports(worker)
+                await publish_reports(worker)
+                messages = [json.loads(row[0]) for row in store.execute("select body from outbox")]
+                assert len(messages) == 2
+                assert "返工补充：再核对一次。" in messages[1]["text"]
         finally:
             worker.api.close()
+
+
+async def test_publisher_preserves_short_dispatch_words(tmp_path, monkeypatch):
+    import httpx
+    from app.feishu.publisher import Publisher
+    from app.feishu.routing import enqueue
+
+    original = "老板原话：\n你必须确认结果。\n大嘴补充：\n你可以自己选工具。"
+    with closing(journal(tmp_path / "channel")) as store:
+        key = enqueue(store, None, "steward", {"text":original,"reply_to":"om_owner","verbatim":True})
+        row = store.execute("select * from outbox where id=?", (key,)).fetchone()
+        publisher = Publisher({"steward":{}}, store, tmp_path)
+        publisher.http.close()
+        sent = []
+        def transmit(request):
+            sent.append(json.loads(json.loads(request.content)["content"])["text"])
+            return httpx.Response(200, json={"code":0,"data":{"message_id":"om_reply"}})
+        monkeypatch.setattr(publisher, "headers", lambda _: {})
+        with httpx.Client(transport=httpx.MockTransport(transmit)) as publisher.http:
+            publisher.deliver(row)
+        assert sent == [original]

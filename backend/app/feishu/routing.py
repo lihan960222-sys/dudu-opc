@@ -30,6 +30,8 @@ def journal(path):
         primary key(app,event));
     create table if not exists direct_hiring_notices(
         app text,event text,request text,primary key(app,event,request));
+    create table if not exists dispatch_receipt_notices(
+        app text,event text,version integer,outgoing text,primary key(app,event,version));
     create table if not exists owner_readwrite_requests(
         app text,event text,message text,owner text,tenant text,primary key(app,event));
     create table if not exists direct_finals(
