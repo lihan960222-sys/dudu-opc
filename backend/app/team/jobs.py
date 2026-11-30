@@ -44,8 +44,10 @@ def _failure_outcome(turn):
 
 
 def event(db, job, kind, detail=None):
-    db.add(AgentJobEvent(job_id=job.id, kind=kind, detail=detail or {}))
+    record = AgentJobEvent(job_id=job.id, kind=kind, detail=detail or {})
+    db.add(record)
     job.last_activity_at = service.now()
+    return record
 
 
 class Jobs:
@@ -70,6 +72,7 @@ class Jobs:
         if "read_only" in args and type(args["read_only"]) is not bool:
             raise service.TeamError("invalid_input", "read_only must be true or false.")
         pin = context = None
+        amendments = []
         carried_tool = None
         restricted_handoff = False
         stopped = ()
@@ -131,6 +134,10 @@ class Jobs:
                 source_turn = holder.requester_turn_id if holder else turn.id
                 try:
                     context = await resolve_assignment_context(db, self.rt.owner_id, source_turn)
+                    if (holder and previous and previous.status in TERMINAL and previous.task_id
+                            and previous.parent_id == holder.id and args.get("rework") and not recovery_root):
+                        from app.services.assignment_context import owner_amendments
+                        amendments = await owner_amendments(db, previous, turn.id)
                     if status_only(context.original_text):
                         raise service.TeamError("status_only", await status_text(db,self.rt.owner_id,context))
                     if len(context.reference_task_ids) == 1 and not args.get("rework"):
@@ -202,15 +209,16 @@ class Jobs:
             from app.team import work_verification
             check=work_verification.contract(args.get("completion_check"))
             owner_handoff = context and settings.STEWARD_STRICT_OWNER == self.rt.owner_id
+            delivery_context = amendments[-1] if amendments else context
             if owner_handoff and check["kind"] == "inspection":
                 check = {"kind":"report"}
             if restricted_handoff:
                 from app.services.assignment_context import owner_supplied_check
-                if not owner_supplied_check(check, context.original_text):
+                if not owner_supplied_check(check, delivery_context.original_text):
                     raise service.TeamError("private_handoff_check","请按老板本轮给出的文件或命令设置验收，前任私有材料须由接手员工自行获权查阅。")
             elif owner_handoff:
                 from app.services.assignment_context import steward_output_check
-                check = await steward_output_check(db, self.rt.owner_id, context, target, args.get("task_id"), check)
+                check = await steward_output_check(db, self.rt.owner_id, delivery_context, target, args.get("task_id"), check)
             if args.get("completion_check") and not scoped_command:
                 raise service.TeamError("outside_scope","交付核对仅适用于员工的项目任务。")
             if command_fields.intersection(args) and not scoped_command:
@@ -312,7 +320,7 @@ class Jobs:
                     if owner_handoff and prior_check["kind"] == "inspection":
                         prior_check = {"kind":"report"}
                     if owner_handoff and not restricted_handoff:
-                        prior_check = await steward_output_check(db, self.rt.owner_id, context, target, earlier.task_id, prior_check)
+                        prior_check = await steward_output_check(db, self.rt.owner_id, delivery_context, target, earlier.task_id, prior_check)
                     if "completion_check" in args and check!=prior_check:
                         raise service.TeamError("changed_delivery","返工需沿用原任务的验收要求。")
                     check=prior_check
@@ -364,7 +372,7 @@ class Jobs:
                         from app.services.role_workspace import checked_root, validate_configured_location
                         from app.team.steward_review import direct_project_mode
                         # Only a verified owner gave the employee this standing role grant.
-                        if await direct_project_mode(db, self.rt.owner_id, child, context.turn_id, "ask") == "accept_edits":
+                        if await direct_project_mode(db, self.rt.owner_id, child, delivery_context.turn_id, "ask") == "accept_edits":
                             folder = checked_root(Path(child.role_path))
                             validate_configured_location(folder)
                             await feature_tasks.check_employee_root(db, self.rt.owner_id, child, folder)
@@ -376,6 +384,9 @@ class Jobs:
                             "event_key":context.event_key, "text":context.original_text, "attachments":list(context.attachments),
                             "reply_to_turn_id":context.reply_to_turn_id, "reference_event_key":context.reference_event_key,
                             "named_employees":list(context.named_agent_ids), "quoted_owner":context.quoted_owner})
+                    for source in amendments:
+                        event(db, job, "owner_amendment", {"turn_id":source.turn_id, "thread_id":source.thread_id,
+                            "event_key":source.event_key, "text":source.original_text, "attachments":list(source.attachments)})
                 except ValueError as exc:
                     raise service.TeamError('invalid_command', str(exc)) from exc
             if pin:
@@ -806,11 +817,16 @@ class Jobs:
                 holder=await db.get(AgentJob,row.parent_id,with_for_update=True)
                 if is_recovery(holder) and holder.status=="needs_input":
                     holder.status,holder.question="waiting",None
-            event(db, row, 'clarified', {'question_turn_id':expected, 'lead_turn_id':run.turn_id})
+            clarification = event(db, row, 'clarified', {'question_turn_id':expected, 'lead_turn_id':run.turn_id})
             if model_review:
                 event(db, row, progress_review.REVIEW, model_review)
             elif row.mode == "work":
                 event(db, row, "owner_clarification", {"turn_id":run.turn_id})
+            if row.task_id is not None and row.mode == "work":
+                from app.services.assignment_dispatch import content
+                await db.flush()
+                owner_turn = turn if model_review is None and team.lead_agent_id == run.agent_id else None
+                await content(db, row, clarification=clarification, owner_turn=owner_turn)
             await db.commit()
         self.kick()
         return {'job_id':identifier, 'status':'queued'}

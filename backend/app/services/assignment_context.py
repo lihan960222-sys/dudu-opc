@@ -485,6 +485,50 @@ async def _legacy_request(db, job):
     return None
 
 
+def _requests_amendment(text):
+    """A quoted card can also be the subject of a question or a comparison."""
+    if re.search(r"(?:^|[，,。；;：:\n])\s*(?:请|麻烦)?(?:另开|另建|新建)[^，,。；;\n]{0,16}(?:任务|工单)", text):
+        return False
+    for sentence in re.findall(r"[^。？！?!；;\n]+[。？！?!；;]?", text):
+        if sentence.rstrip().endswith(("？", "?", "吗", "么", "吗。", "么。")):
+            continue
+        if re.search(r"(?:^|[，,：:])\s*(?:请|麻烦)?(?:调整|改为|改成|改用|改一下|"
+                     r"补充(?:要求|说明)|追加|更改|变更|把[^。；;？！?\n]{1,60}(?:改为|改成|替换))"
+                     r"(?!进度|状态|情况)|^\s*(?:please\s+)?(?:change|revise|amend|replace)\b",
+                     sentence, re.I):
+            return True
+    return False
+
+
+async def owner_amendments(db, previous, before_turn_id):
+    """Recover direct changes to this one card that arrived before the steward's rework turn."""
+    from app.services.feature_tasks import assignment_current
+
+    if not previous.task_id or not await assignment_current(db, previous):
+        return []
+    scope = await db.get(FeatureScope, previous.task_id)
+    if not scope or scope.project != previous.project:
+        return []
+    epoch = Event.data["reference_epochs"][str(previous.task_id)].as_integer()
+    turns = await db.scalars(select(Event.turn_id).where(
+        Event.thread_id == previous.requester_thread_id, Event.type == "turn.started",
+        Event.turn_id > previous.requester_turn_id, Event.turn_id < before_turn_id,
+        epoch == previous.assignment_epoch).order_by(Event.turn_id))
+    amendments = []
+    for turn_id in turns:
+        try:
+            source = await resolve_assignment_context(db, previous.owner_id, turn_id)
+        except ValueError:
+            continue
+        if (source.reference_task_ids != (previous.task_id,)
+                or source.reference_epochs.get(str(previous.task_id)) != previous.assignment_epoch
+                or source.named_agent_ids and previous.assignee_agent_id not in source.named_agent_ids):
+            continue
+        if _requests_amendment(source.original_text):
+            amendments.append(source)
+    return amendments
+
+
 async def employee_input(db, job):
     """Carry owner-submitted materials with the card, subject to the receiving employee's access."""
     if job.origin_kind == "routine" and (job.origin_ref or "").startswith("knowledge-week-"):
@@ -497,7 +541,13 @@ async def employee_input(db, job):
     rows = await db.execute(select(AgentJob,AgentJobEvent.detail).outerjoin(AgentJobEvent,
         and_(AgentJob.id==AgentJobEvent.job_id, AgentJobEvent.kind=="owner_request"))
         .where(AgentJob.owner_id==job.owner_id, AgentJob.task_id==job.task_id, tenure,
-               AgentJob.id<=job.id, AgentJob.kind=="job", AgentJob.mode=="work").order_by(AgentJob.id))
+               AgentJob.id<=job.id, AgentJob.kind=="job", AgentJob.mode=="work").order_by(AgentJob.id, AgentJobEvent.id))
+    rows = rows.all()
+    amendments = {}
+    for job_id, detail in await db.execute(select(AgentJobEvent.job_id, AgentJobEvent.detail).where(
+            AgentJobEvent.job_id.in_([earlier.id for earlier, _ in rows]),
+            AgentJobEvent.kind == "owner_amendment").order_by(AgentJobEvent.id)):
+        amendments.setdefault(job_id, []).append(detail)
     messages, files, seen_turns = [], {}, set()
     for earlier, row in rows:
         if earlier.origin_kind == "routine" and (earlier.origin_ref or "").startswith("knowledge-week-"):
@@ -512,9 +562,7 @@ async def employee_input(db, job):
                 continue
         if not row:
             row = await _legacy_request(db, earlier)
-        if not row:
-            continue
-        for request in (row.get("quoted_owner"), row):
+        for request in ((row or {}).get("quoted_owner"), row, *amendments.get(earlier.id, ())):
             if not request or request["turn_id"] in seen_turns:
                 continue
             seen_turns.add(request["turn_id"])
@@ -523,7 +571,7 @@ async def employee_input(db, job):
                 if inherited and attachment["thread_id"] != earlier.requester_thread_id:
                     continue
                 files[(attachment["thread_id"],attachment["id"])] = attachment
-    return messages, list(files.values())
+    return sorted(messages, key=lambda message:message["turn_id"]), list(files.values())
 
 
 async def handoff_progress(db, job):
