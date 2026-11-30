@@ -269,11 +269,16 @@ def requested_output_check(check, text):
              or entry["path"].replace("/", "\\") in text]
     located = []
     for entry in files:
-        locations = list(re.finditer(
-            r"(工作目录|岗位目录|项目根目录|任务目录)(?:下|里)?(?:的)?\s*[`\"']?" +
-            re.escape(entry["path"]).replace("/", r"[/\\]"), text))
+        path = re.escape(entry["path"]).replace("/", r"[/\\]")
+        directory = r"(工作目录|岗位目录|项目根目录|任务目录)"
+        locations = [(match.end(), match[1]) for match in re.finditer(
+            directory + r"(?:下|里)?(?:的)?\s*[`\"']?" + path, text)]
+        # Also bind destinations written after this file (e.g. "result.txt 移到任务目录").
+        # Stay within a short relation in the same clause, never across another file.
+        locations.extend((match.end(), match[1]) for match in re.finditer(
+            path + r"[`\"']?\s*[\u4e00-\u9fff]{0,12}?(?:到|在|入|至)\s*" + directory, text))
         if locations:
-            entry = {**entry, "scope":"task" if locations[-1][1] == "任务目录" else "role"}
+            entry = {**entry, "scope":"task" if max(locations)[1] == "任务目录" else "role"}
         located.append(entry)
     files = located
     if commands:
