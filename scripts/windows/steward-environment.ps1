@@ -89,6 +89,7 @@ function Initialize-StewardEnvironment {
     }
     $env:STEWARD_WHISPER_MODEL_DIR = Join-Path $DataDir "models/faster-whisper-tiny"
     $env:STEWARD_STRICT_OWNER = "local-owner"
+    if (-not $env:EMPLOYEE_NATIVE_DEFAULT) { $env:EMPLOYEE_NATIVE_DEFAULT = "1" }
     $env:SUPARAGENT_HOST = "127.0.0.1"
     $env:TRUSTED_HOSTS = "127.0.0.1,localhost,[::1]"
     $env:LOOPBACK_TRUST = "off"

@@ -110,7 +110,8 @@ def native_shell_enabled(owner_id: str, employee_id: int) -> bool:
     try:
         info = path.lstat()
     except FileNotFoundError:
-        return False
+        # No preference recorded yet: the owner's employees follow the machine default.
+        return native_allowed(owner_id) and settings.EMPLOYEE_NATIVE_DEFAULT
     if (stat.S_ISREG(info.st_mode) and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
             and info.st_nlink == 1 and info.st_size <= 8192):
         value = path.read_bytes().strip()
@@ -124,11 +125,9 @@ def save_native_shell(owner_id: str, employee_id: int, enabled: bool) -> None:
         raise ValueError("原生执行设置无效。")
     from app.services.agent_memory import write_atomic
     path = _native_preference_path(owner_id, employee_id)
-    if not enabled:
-        path.unlink(missing_ok=True)
-        return
     _private_directory(path.parent)
-    write_atomic(path, "true")
+    # "false" is recorded rather than deleted: deleting would fall back to the machine default.
+    write_atomic(path, "true" if enabled else "false")
 
 
 def native_allowed(owner_id: str) -> bool:

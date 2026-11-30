@@ -369,6 +369,24 @@ def test_native_tier_keeps_the_owner_environment_without_any_profile(tmp_path, m
     assert any(option.startswith("windows.sandbox") for option in project.cli_options()[1::2])
 
 
+def test_native_tier_follows_the_machine_default_and_an_explicit_opt_out(tmp_path, monkeypatch):
+    from app.services import employee_runtime
+    from app.core.config import settings as live_settings
+
+    project = employee_project(tmp_path, monkeypatch)
+    owner, employee = project.owner_id, project.employee_id
+    monkeypatch.setattr(live_settings, "STEWARD_STRICT_OWNER", owner)
+    monkeypatch.setattr(live_settings, "EMPLOYEE_NATIVE_DEFAULT", True)
+    assert employee_runtime.native_shell_enabled(owner, employee) is True
+    employee_runtime.save_native_shell(owner, employee, False)
+    assert employee_runtime.native_shell_enabled(owner, employee) is False
+    employee_runtime.save_native_shell(owner, employee, True)
+    assert employee_runtime.native_shell_enabled(owner, employee) is True
+    monkeypatch.setattr(live_settings, "EMPLOYEE_NATIVE_DEFAULT", False)
+    employee_runtime.save_native_shell(owner, employee, False)
+    assert employee_runtime.native_shell_enabled(owner, employee) is False
+
+
 def test_native_tier_is_opt_in_and_keeps_the_v2_settings_file_untouched(tmp_path, monkeypatch):
     from app.services import employee_runtime
 

@@ -1030,6 +1030,9 @@ class _CodexTurn:
             # Native subagents create separate Codex threads. Delegation here
             # belongs to the service team bridge and its employee task records.
             common.setdefault("config", {}).update({"features.multi_agent": False, "features.multi_agent_v2": False})
+        if self.project and getattr(self.project, "native_shell", False):
+            # A native employee keeps Codex's own web search instead of the app's silence.
+            common.setdefault("config", {})["web_search"] = '"live"'
         if self.coordinator:
             common.setdefault("config", {}).setdefault("features", {}).update(shell_tool=False, unified_exec=False)
             common["environments"] = []

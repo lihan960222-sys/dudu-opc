@@ -103,6 +103,9 @@ class Settings(BaseSettings):
     TEAM_MAX_CREATED_PER_TURN: int = 4
     TEAM_MAX_AGENTS: int = 50
     STEWARD_STRICT_OWNER: str = ''
+    # The owner's own employees run in the host environment by default; a per-employee
+    # preference file still turns one back into the sandboxed tier.
+    EMPLOYEE_NATIVE_DEFAULT: bool = False
     TEAM_MAX_DEPTH: int = 3
     TEAM_MAX_CHILDREN_PER_TURN: int = 8
     TEAM_MAX_JOBS_PER_ROOT: int = 24
