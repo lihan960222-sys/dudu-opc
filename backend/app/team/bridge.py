@@ -9,10 +9,12 @@ import sys
 import tempfile
 from types import SimpleNamespace
 from sqlalchemy import select, update
+from app.core.logging import get_logger
 from app.db.models import Approval, Turn, Agent
 from app.db.transactions import begin_write
 from app.team import fence, management, notices, policy, service, setup
 
+logger = get_logger(__name__)
 
 def canonical(value):
     return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
@@ -104,6 +106,7 @@ class TeamBridge:
             await asyncio.sleep(.1)
 
     async def handle(self, path):
+        tool = None
         try:
             if path.stat().st_size > 64000:
                 raise service.TeamError('too_large', 'The team request is too large.')
@@ -149,6 +152,8 @@ class TeamBridge:
         except service.TeamError as exc:
             result = {'error': str(exc), 'code': exc.code}
         except Exception:
+            logger.exception("team tool failed", turn_id=self.run.turn_id,
+                             thread_id=self.run.thread_id, tool=tool or "invalid_request")
             result = {'error': 'The team call could not be completed.', 'code': 'team_error'}
         if getattr(self.run.ctx, "project_runtime", None) or getattr(getattr(self.run.ctx, "team", None), "feishu_tools", ()):
             from app.services.employee_resources import model_result

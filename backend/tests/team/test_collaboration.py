@@ -140,7 +140,7 @@ async def test_project_command_requires_delivered_decision_and_exact_argv(harnes
         assert not await consume_allowed_approval(db, turn_id, token, tool, args)
 
 
-async def test_forged_mailbox_without_approval_cannot_create(harness, sessions):
+async def test_policy_authorized_mailbox_still_validates_agent_input(harness, sessions):
     rt, engine, lead, worker = harness
     thread = await rt.create_thread(agent_id=lead.id)
     captured = {}
@@ -156,9 +156,43 @@ async def test_forged_mailbox_without_approval_cannot_create(harness, sessions):
     engine.handlers[thread.id] = handler
     turn = await rt.send_turn(thread.id, 'go')
     await wait_until(lambda: turn.id not in rt._runs)
-    assert captured['code'] == 'not_approved'
+    assert captured['code'] == 'instructions_required'
     async with sessions() as db:
         assert not await db.scalar(select(Agent.id).where(Agent.owner_id == rt.owner_id, Agent.name == 'Forged'))
+
+
+async def test_mailbox_failure_keeps_response_and_local_trace(harness, monkeypatch):
+    from structlog.testing import capture_logs
+
+    rt, engine, lead, _ = harness
+    thread = await rt.create_thread(agent_id=lead.id)
+    captured = {}
+
+    async def handler(ctx, sink, gate):
+        bridge = TeamBridge(rt, rt._runs[ctx.turn_id])
+        async def unavailable(*args, **kwargs):
+            raise RuntimeError("Synthetic dispatch dependency failed")
+        monkeypatch.setattr(bridge, "execute", unavailable)
+        try:
+            path = bridge.folder / "req-diagnostic.working"
+            path.write_text(json.dumps({"name": "list_agents", "arguments": {}}))
+            with capture_logs() as logs:
+                await bridge.handle(path)
+            captured["logs"] = logs
+            captured["response"] = json.loads((bridge.folder / "resp-diagnostic.json").read_text())
+        finally:
+            await bridge.close()
+        return TurnOutcome("succeeded", result="Recorded")
+
+    engine.handlers[thread.id] = handler
+    turn = await rt.send_turn(thread.id, "Show the team")
+    await wait_until(lambda: turn.id not in rt._runs)
+    assert captured["response"]["code"] == "team_error"
+    errors = [entry for entry in captured["logs"] if entry["log_level"] == "error"]
+    assert len(errors) == 1
+    assert errors[0]["turn_id"] == turn.id
+    assert errors[0]["tool"] == "mcp__team__list_agents"
+    assert errors[0]["exc_info"]
 
 
 async def test_delegation_runs_child_stricter_mode_and_settles_once(harness, sessions):
