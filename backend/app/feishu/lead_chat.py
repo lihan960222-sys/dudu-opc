@@ -183,8 +183,8 @@ async def publish_reports(worker):
         superseded_dispatches = set()
         from app.services.feature_tasks import assignment_current
         children = await db.scalars(select(AgentJob).where(
-            AgentJob.owner_id==cfg['owner_id'], AgentJob.parent_id.in_(jobs), AgentJob.task_id.is_not(None),
-            AgentJob.kind=="job", AgentJob.mode=="work"))
+            AgentJob.owner_id==cfg['owner_id'], AgentJob.parent_id.in_(jobs),
+            AgentJob.kind=="job", AgentJob.mode.in_(("work", "consult"))))
         for child in children:
             if await assignment_current(db, child, lock=True):
                 dispatches[child.parent_id].append(child.id)

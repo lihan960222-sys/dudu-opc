@@ -17,8 +17,9 @@ from tests.services.thread_harness import cleanup_jobs, owner, sessions  # noqa:
 
 @pytest.mark.parametrize("after_enqueue", [False, True])
 @pytest.mark.parametrize("withdraw_all", [False, True])
+@pytest.mark.parametrize("sibling_has_card", [False, True])
 async def test_reassignment_keeps_only_current_sibling_report(
-        sessions, owner, cleanup_jobs, tmp_path, monkeypatch, after_enqueue, withdraw_all):
+        sessions, owner, cleanup_jobs, tmp_path, monkeypatch, after_enqueue, withdraw_all, sibling_has_card):
     monkeypatch.setattr(session, "AsyncSessionLocal", sessions)
     async with sessions() as db:
         lead = await agent_store.create_agent(db, owner_id=owner, name="Lead", make_lead=True)
@@ -29,6 +30,9 @@ async def test_reassignment_keeps_only_current_sibling_report(
             await service.change_member(db, owner, employee.id)
         cards = []
         for employee in (a, b):
+            if employee is b and not sibling_has_card:
+                cards.append(None)
+                continue
             card = await feature_tasks.route(db, owner_id=owner, agent_id=employee.id,
                 project="P", event_key=f"original-{employee.id}", title=f"Task {employee.id}",
                 text="Return the test result", intent="independent")
@@ -59,6 +63,8 @@ async def test_reassignment_keeps_only_current_sibling_report(
                 await publish_reports(worker)
             async with sessions() as db:
                 for task in cards if withdraw_all else cards[:1]:
+                    if task is None:
+                        continue
                     await feature_tasks.reassign(db, task, 1, successor.id, f"change-{task}", owner_id=owner)
                 await db.commit()
             if after_enqueue:
@@ -72,7 +78,7 @@ async def test_reassignment_keeps_only_current_sibling_report(
                 await publish_reports(worker)
                 await worker.flush_assignment_reports()
             finals = [body for body in sent if not body.get("verbatim")]
-            if withdraw_all:
+            if withdraw_all and sibling_has_card:
                 assert finals == []
             else:
                 assert len(finals) == 1
