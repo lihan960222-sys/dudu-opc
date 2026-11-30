@@ -174,11 +174,16 @@ async def publish_reports(worker):
                     confirmed[job.id]=report
         from collections import defaultdict
         dispatches = defaultdict(list)
-        children = await db.execute(select(AgentJob.parent_id, AgentJob.id).where(
+        superseded_dispatches = set()
+        from app.services.feature_tasks import assignment_current
+        children = await db.scalars(select(AgentJob).where(
             AgentJob.owner_id==cfg['owner_id'], AgentJob.parent_id.in_(jobs), AgentJob.task_id.is_not(None),
             AgentJob.kind=="job", AgentJob.mode=="work"))
-        for root_id, child_id in children:
-            dispatches[root_id].append(child_id)
+        for child in children:
+            if await assignment_current(db, child, lock=True):
+                dispatches[child.parent_id].append(child.id)
+            else:
+                superseded_dispatches.add(child.parent_id)
         pending_hires = {}
         proposals = await db.execute(select(AgentJob.parent_id, TeamSetupRequest.request_id, TeamSetupRequest.thread_id)
             .join(TeamSetupRequest, TeamSetupRequest.plan['_origin_job'].as_integer() == AgentJob.id)
@@ -200,6 +205,9 @@ async def publish_reports(worker):
             worker.db.execute('update direct_team_reports set checked=unixepoch() where job=?',(row['job'],))
             if not job or job.outcome=='reassigned' or job.requester_thread_id!=row['thread'] or job.requester_turn_id!=row['turn']:
                 worker.db.execute('update direct_team_reports set finished=1 where job=?',(row['job'],))
+                continue
+            if job.id in superseded_dispatches and not dispatches[job.id]:
+                worker.db.execute('update direct_team_reports set finished=1 where job=?',(job.id,))
                 continue
             if dispatch_recovery.is_recovery(job) and dispatch_recovery.original_reply(worker.db,cfg,job)!=row["message"]:
                 continue

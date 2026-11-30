@@ -452,6 +452,12 @@ class Worker:
                 else:
                     with self.db:
                         self.db.execute("update outbox set state='superseded' where id=? and state='pending'",(outgoing,))
+                        # A reassignment can land after a mixed report was queued.
+                        # Rebuild that report on the next tick for its still-current
+                        # siblings; all-withdrawn roots are closed without sending.
+                        self.db.execute("""update direct_team_reports set finished=0 where exists
+                            (select 1 from direct_finals f where f.app=direct_team_reports.app
+                             and f.event=direct_team_reports.event and f.outgoing=?)""", (outgoing,))
                 await db.commit()
 
     def flush(self, *, cleanup=True, history_id=None, assignment_id=None, approvals_only=False):

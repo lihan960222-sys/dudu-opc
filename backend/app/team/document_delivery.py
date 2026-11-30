@@ -264,14 +264,26 @@ async def remember_routing(runtime,run,accepted,requested_tool=None):
 
 async def owner_report(db, root, draft, *, extra_errors=None):
     children = await children_with_contracts(db,root)
+    current = []
+    withdrawn = False
+    for child, tool, pin in children:
+        if await assignment_current(db, child, lock=True):
+            current.append((child, tool, pin))
+        else:
+            withdrawn = True
+    children = current
     errors={**await routing_errors(db,root),**(extra_errors or {})}
-    if not any(tool for _,tool,_ in children) and not errors:
+    if not any(tool for _,tool,_ in children) and not errors and not withdrawn:
         return None
     lead = await db.get(Agent,root.assignee_agent_id)
     team=await service.team_for(db,root.owner_id)
     if not team or not lead or lead.archived_at or not (team.lead_agent_id==lead.id==root.requester_agent_id):
         return Report("老板，经办团队已经变更，我还不能确认原派工的交付。",True)
-    failed, needs_receipt_text, lines = bool(errors), False, list(dict.fromkeys(errors.values()))
+    failed, needs_receipt_text, lines = bool(errors), withdrawn, list(dict.fromkeys(errors.values()))
+    if withdrawn:
+        # The aggregate draft may still mention a former assignee. Rebuild this
+        # report from current children instead of forwarding that stale draft.
+        lines.append("已改派的工单另按当前派工跟进，以下是其余工单的结果。")
     pending=False
     reported_stops = set()
     for child,tool,pin in children:
