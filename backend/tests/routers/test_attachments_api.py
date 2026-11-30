@@ -182,6 +182,7 @@ async def test_upload_read_and_send_an_image_to_claude(api, cli, tools_on, sessi
     started = next(e for e in events if e.type == "turn.started")
     assert started.data == {
         "prompt_text": "What is this?",
+        "use_employee_role": True,
         "attachments": [{k: meta[k] for k in ("id", "name", "mime", "bytes", "kind")}],
     }
     assert turn.prompt_text == "What is this?"  # what the person typed, nothing added

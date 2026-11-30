@@ -9,6 +9,22 @@ from app.services import employee_terminal
 from app.team import mcp_server, policy
 
 
+@pytest.fixture
+def local_workstation_project(tmp_path, monkeypatch):
+    from app.core.config import settings
+    from app.services import employee_runtime
+    from tests.services.test_employee_runtime import employee_project
+
+    monkeypatch.setattr(settings, "STEWARD_STRICT_OWNER", "employee-test-owner")
+    project = employee_project(tmp_path, monkeypatch, mode="plan")
+    # Model OS temp separately from user AppData: pytest puts both under real temp,
+    # whose entire tree is correctly treated as backend-private by the runtime.
+    system_temp = tmp_path / "system-temp"
+    system_temp.mkdir()
+    monkeypatch.setattr(employee_runtime.tempfile, "tempdir", str(system_temp))
+    return project
+
+
 def test_one_existing_text_edit_preserves_line_endings_and_checks_revision(tmp_path):
     root = tmp_path / "role"
     task = root / "任务" / "7"
@@ -119,11 +135,9 @@ def test_workstation_creation_is_confined_and_never_clobbers(tmp_path):
     with pytest.raises(ValueError):
         files.create(project, {**data,"path":"new.txt"})
 
-def test_absolute_vendor_log_reads_hide_credentials_and_deny_service_files(tmp_path, monkeypatch):
-    from tests.services.test_employee_runtime import employee_project
+def test_absolute_vendor_log_reads_hide_credentials_and_deny_service_files(tmp_path, monkeypatch, local_workstation_project):
     from app.core.config import settings
-    monkeypatch.setattr(settings, "STEWARD_STRICT_OWNER", "employee-test-owner")
-    project = employee_project(tmp_path, monkeypatch, mode="plan")
+    project = local_workstation_project
     local = tmp_path / "AppData" / "Local"
     monkeypatch.setenv("LOCALAPPDATA", str(local))
     logs = local / "Vendor" / "logs"
@@ -139,18 +153,17 @@ def test_absolute_vendor_log_reads_hide_credentials_and_deny_service_files(tmp_p
     config.write_text(token,encoding="utf8")
     assert files.inspect_local(project, {"path":str(config),"operation":"read"})["contents_hidden"]
     assert files.inspect_local(project, {"path":str(log),"operation":"metadata"})["bytes"] == log.stat().st_size
-    for raw in (str(settings.SQLITE_FILE), str(logs / ".." / "settings.json"), "relative.txt", str(log)+":data"):
+    service_temp_log = tmp_path / "system-temp" / "private.log"
+    service_temp_log.write_text("private service data", encoding="utf8")
+    for raw in (str(settings.SQLITE_FILE), str(service_temp_log), str(logs / ".." / "settings.json"), "relative.txt", str(log)+":data"):
         with pytest.raises((OSError,ValueError)):
             files.inspect_local(project, {"path":raw,"operation":"read"})
     os.link(log, logs / "linked.txt")
     with pytest.raises(ValueError):
         files.inspect_local(project, {"path":str(log), "operation":"read"})
 
-def test_local_find_returns_newest_metadata_and_reports_partial_scans(tmp_path,monkeypatch):
-    from app.core.config import settings
-    from tests.services.test_employee_runtime import employee_project
-    monkeypatch.setattr(settings, "STEWARD_STRICT_OWNER", "employee-test-owner")
-    project = employee_project(tmp_path, monkeypatch, mode="plan")
+def test_local_find_returns_newest_metadata_and_reports_partial_scans(tmp_path,monkeypatch,local_workstation_project):
+    project = local_workstation_project
     appdata = tmp_path / "Local"
     monkeypatch.setenv("LOCALAPPDATA", str(appdata))
     base = appdata / "Vendor"
