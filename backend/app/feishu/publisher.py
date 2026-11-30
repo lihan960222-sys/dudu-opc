@@ -93,7 +93,19 @@ class Publisher:
         try:
             with self.http.stream('GET', url, headers=self.headers(identity),
                     params={'type':'image' if part['kind']=='image' else 'file'}) as response:
-                response.raise_for_status()
+                try:
+                    response.raise_for_status()
+                except httpx.HTTPStatusError as exc:
+                    # HTTP 400 covers several unrelated platform failures. Keep
+                    # only its numeric code; the message can contain private data.
+                    try:
+                        response.read()
+                        code = response.json().get('code')
+                        if type(code) is int:
+                            exc.feishu_code = code
+                    except (ValueError, AttributeError, httpx.HTTPError):
+                        pass
+                    raise
                 if 'application/json' in response.headers.get('content-type',''):
                     response.read()
                     checked(response)

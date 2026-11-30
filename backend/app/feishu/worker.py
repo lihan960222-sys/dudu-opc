@@ -644,6 +644,8 @@ class Worker:
                 reason = type(exc).__name__
                 if isinstance(exc,httpx.HTTPStatusError):
                     reason += f' HTTP {exc.response.status_code}'
+                    if type(getattr(exc, 'feishu_code', None)) is int:
+                        reason += f' Feishu {exc.feishu_code}'
                 if latest['state'] in ('running','submitting','direct_submitting'):
                     # Neither phase may ever fall back to creating another dispatch.
                     with self.db:
