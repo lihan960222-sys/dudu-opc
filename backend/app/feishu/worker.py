@@ -196,7 +196,14 @@ class Worker:
             (parent,row['event'])).fetchone()
         # A bound owner talks to their existing lead, regardless of model or employee name.
         # Explicit gateway commands and answers to old numbered menus still use their original records.
-        if lead_conversation and not intent and not (pending and re.fullmatch(r'#\d+', text.strip())):
+        legacy_command = bool(intent and role in self.cfg['roles'])
+        if lead_conversation and legacy_command:
+            from app.services.assignment_context import _text_task_references
+            referenced, excluded = _text_task_references(text)
+            # Numbered work, including an explicitly excluded old card, belongs
+            # to the lead's owner-context resolver rather than a legacy title.
+            legacy_command = not (referenced or excluded)
+        if lead_conversation and not legacy_command and not (pending and re.fullmatch(r'#\d+', text.strip())):
             await self.route_direct(row, msg, text)
             return
         source = row['message']
