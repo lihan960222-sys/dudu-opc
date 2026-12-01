@@ -79,8 +79,9 @@ async def transfer_request(receipt_pair, tmp_path):
     return pair, text
 
 
-@pytest.mark.parametrize("wording", ["full", "topic", "compact", "quoted", "quoted_wrong_then_correct", "quoted_former_employee"])
-async def test_transfer_to_owner_of_sibling_keeps_requested_card_and_receipt(transfer_request, sessions, owner, monkeypatch, wording):
+@pytest.mark.parametrize("wording", ["full", "topic", "compact", "quoted", "quoted_wrong_then_correct", "quoted_former_employee",
+                                     "forward_glued", "forward_spaced", "reverse_glued", "reverse_spaced"])
+async def test_transfer_to_owner_of_sibling_keeps_requested_card_and_receipt(transfer_request, sessions, owner, monkeypatch, wording, tmp_path):
     from app.core.config import settings
     from app.db.models import WorkItem
     from app.services.codex_adapter import CodexAdapter
@@ -89,17 +90,34 @@ async def test_transfer_to_owner_of_sibling_keeps_requested_card_and_receipt(tra
 
     pair, text = transfer_request
     old, sibling = pair.jobs
+    former, recipient = pair.staff
+    if wording.startswith(("forward_", "reverse_")):
+        if wording.startswith("reverse_"):
+            old, sibling = sibling, old
+            former, recipient = recipient, former
+            old.status, old.outcome = "cancelled", "stopped"
+            sibling.status, sibling.outcome = "completed", "succeeded"
+            recipient.role_path = str(tmp_path)
+            await pair.db.commit()
+        gap = " " if wording.endswith("spaced") else ""
+        text = (f"把 C20-H 工单 #{old.task_id} 从{gap}{former.name}{gap}改派给 {recipient.name}，保留原工单号并停止{former.name}这一轮。"
+                f"{recipient.name} 在他自己工作目录下写 Dudu实机测试/C20-H.txt，保留 8*31 的算式和正确结果，"
+                f"执行人改成 {recipient.name}，标记 C20-H。C20-J 工单 #{sibling.task_id} 继续原安排，不要停止它。")
     if wording == "topic":
         text = f"工单 #{old.task_id}，改派给焊sir；工单 #{sibling.task_id} 继续原安排"
     elif wording == "compact":
         text = f"把#{old.task_id}交接给焊sir，#{sibling.task_id}保持不变"
-    recipient = pair.staff[1]
     monkeypatch.setattr(settings, "STEWARD_STRICT_OWNER", owner)
     if wording == "quoted_former_employee":
         await service.change_member(pair.db, owner, pair.staff[0].id, remove=True)
     quoted = wording.startswith("quoted")
     turn = await thread_store.start_turn(pair.db, pair.chat.id, text, origin="person",
         assignment_source=quoted_reference(pair) if quoted else None)
+    if wording.startswith(("forward_", "reverse_")):
+        source = await assignment_context.resolve_assignment_context(pair.db, owner, turn.id)
+        assert source.named_agent_ids == (recipient.id,)
+        with pytest.raises(ValueError, match="工单"):
+            await assignment_context.resolve_card(pair.db, owner, source, recipient.id, {"task_id":sibling.task_id})
     if quoted:
         source = await assignment_context.resolve_assignment_context(pair.db, owner, turn.id)
         assert source.reference_task_ids == (old.task_id,)
@@ -120,13 +138,16 @@ async def test_transfer_to_owner_of_sibling_keeps_requested_card_and_receipt(tra
             await jobs.enqueue(run, {**args, "task_id":sibling.task_id}, reply="resume")
     job = await jobs.enqueue(run, args, reply="resume")
     assert (job.task_id, job.assignee_agent_id, job.assignment_epoch) == (old.task_id, recipient.id, 2)
+    if wording.startswith(("forward_", "reverse_")):
+        retry = await jobs.enqueue(run, args, reply="resume")
+        assert retry.id == job.id
     async with sessions() as db:
         assert (await db.get(WorkItem, old.task_id)).agent_id == recipient.id
         assert (await db.get(AgentJob, old.id)).status == "cancelled"
         assert (await db.get(AgentJob, sibling.id)).status == "completed"
         assert (await db.get(FeatureScope, sibling.task_id)).assignment_epoch == 1
         notices = await dispatch_receipt.describe(db, owner, job.root_id)
-        assert notices[0]["text"].splitlines()[0] == f"交给 焊sir · 工单 #{old.task_id}"
+        assert notices[0]["text"].splitlines()[0] == f"交给 {recipient.name} · 工单 #{old.task_id}"
 
 
 @pytest.mark.parametrize("case", ["preserved_sibling", "topic_sibling", "compact_sibling", "ambiguous",

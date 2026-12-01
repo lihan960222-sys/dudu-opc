@@ -140,10 +140,14 @@ class Jobs:
                         amendments = await owner_amendments(db, previous, turn.id)
                     if status_only(context.original_text):
                         raise service.TeamError("status_only", await status_text(db,self.rt.owner_id,context))
-                    if len(context.reference_task_ids) == 1 and not args.get("rework"):
-                        previous = await accepted_job(db, self.rt.owner_id, turn.id, context.reference_task_ids[0], target, context)
-                        if previous:
-                            return previous
+                    references = context.reference_task_ids
+                    retry_card = references[0] if len(references) == 1 else args.get("task_id")
+                    if not args.get("rework") and type(retry_card) is int and retry_card in references:
+                        # The successful transfer itself changed the holder and epoch. Check for its
+                        # existing job before trying to authorize a second transfer from the old holder.
+                        accepted = await accepted_job(db, self.rt.owner_id, turn.id, retry_card, target, context)
+                        if accepted:
+                            return accepted
                     selected = await resolve_card(db, self.rt.owner_id, context, target, args)
                     if selected:
                         card, scope = selected

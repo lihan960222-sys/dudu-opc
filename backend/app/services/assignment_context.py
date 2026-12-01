@@ -222,15 +222,27 @@ async def resolve_assignment_context(db, owner_id, turn_id):
         ids = [i for i in text_ids if i in directed] if directed else [*ids, *text_ids]
     elif not ids:
         ids.extend(text_ids)
+    holders = {}
     if ids:
-        query = select(WorkItem.id).join(FeatureScope, FeatureScope.task_id == WorkItem.id).where(
-            WorkItem.owner_id == owner_id, WorkItem.id.in_(ids))
+        query = (select(WorkItem.id, Agent.name)
+                 .join(FeatureScope, FeatureScope.task_id == WorkItem.id)
+                 .outerjoin(Agent, Agent.id == WorkItem.agent_id)
+                 .where(WorkItem.owner_id == owner_id, WorkItem.id.in_(ids)))
         if project:
             query = query.where(steward_task_scope(owner_id, project, thread.id))
         elif transfer_from_text:
             query = query.where(WorkItem.id.in_(_chat_tasks(owner_id, thread.id)))
-        if set(await db.scalars(query)) != set(ids):
+        holders = dict((await db.execute(query)).all())
+        if holders.keys() != set(ids):
             raise service.TeamError("assignment_reference_scope", "任务编号不属于当前老板或项目。")
+    # Bind both ends of an explicit from/to instruction to its numbered card.
+    # The former holder can have left the team. Only the recipient must be an active member.
+    recipient_phrases = []
+    for task_id, clause in _transfer_clauses(first):
+        if former := holders.get(task_id):
+            instruction = rf"从\s*{re.escape(former)}\s*(?:改派|转交|交接|改交)给\s*"
+            if match := re.search(instruction, clause, re.I):
+                recipient_phrases.append(clause[match.end():])
     members = await db.execute(select(Agent.id, Agent.name).where(Agent.owner_id == owner_id,
         Agent.team_id == team.id, Agent.id != team.lead_agent_id, Agent.archived_at.is_(None)))
     named = []
@@ -242,7 +254,8 @@ async def resolve_assignment_context(db, owner_id, turn_id):
                     rf"|{_TASK_REFERENCE}\s*(?:改派|转交|交接|改交)给\s*{who}(?![a-zA-Z0-9_])"
                     rf"|(?:^|[，。；,;！!\s]){who}\s*(?:接手|接办|负责)"
                     rf"|\b(?:assign|reassign|hand|give)\b[^.?!\n]{{0,60}}?\bto\s+{who}\b|\bask\s+{who}\s+to\b")
-        if re.search(directed, first, re.I):
+        if re.search(directed, first, re.I) or any(
+                re.match(rf"{who}(?![a-zA-Z0-9_])", phrase, re.I) for phrase in recipient_phrases):
             named.append(agent_id)
     attachments = _attachments(thread.id, started)
     return AssignmentContext(turn.id, thread.id, direct.event_key if direct else f"owner-turn-{turn.id}",
@@ -429,9 +442,8 @@ async def steward_context(db, owner, turn):
 _TRANSFER = re.compile(r"给错人|派错人|改派|转交给|交接给|改交给|换.{0,20}接手|\breassign\b", re.I)
 
 
-def _transfer_references(text):
-    """Find unambiguous card numbers in the owner's transfer instructions."""
-    targets = set()
+def _transfer_clauses(text):
+    """Yield each affirmative transfer instruction and the card it identifies."""
     for sentence in re.split(r"[。；;！？!?]|\.(?=\s|$)", text):
         topics = set()
         for clause in re.split(r"[，,]", sentence):
@@ -446,9 +458,12 @@ def _transfer_references(text):
                 if not ids and re.fullmatch(r"(?:请|麻烦|please)?\s*", clause[:match.start()], re.I):
                     candidates = topics
                 if len(candidates) == 1:
-                    targets.update(candidates)
+                    yield next(iter(candidates)), clause
             topics.clear()
-    return targets
+
+
+def _transfer_references(text):
+    return {task_id for task_id, _ in _transfer_clauses(text)}
 
 
 async def resolve_card(db, owner, context, target, args):
