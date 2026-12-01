@@ -642,7 +642,7 @@ def _private_skill_options(project, disabled):
     config = project.profile / "config.toml"
     rules = []
     if config.exists():
-        if config.resolve() != config or not config.is_file() or config.stat().st_nlink != 1 or config.stat().st_size > 1024 * 1024:
+        if config.resolve() != config or not config.is_file() or config.stat().st_nlink != 1:
             raise ValueError("无法核实员工的私有 Codex 配置文件。")
         with config.open("rb") as stream:
             effective = tomllib.load(stream).get("skills", {})
@@ -650,10 +650,17 @@ def _private_skill_options(project, disabled):
         if not isinstance(rules, list):
             raise ValueError("员工私有配置中的技能设置格式有误。")
     records = []
+    payload_bytes = 0
     for rule in [*rules, *({"path": str(path), "enabled": False} for path in sorted(disabled))]:
         if not isinstance(rule, dict) or not all(isinstance(v, (str, bool)) for v in rule.values()):
             raise ValueError("员工私有配置中的技能规则无法核实。")
-        records.append("{" + ",".join(f"{json.dumps(k)}={json.dumps(v, ensure_ascii=False)}" for k,v in rule.items()) + "}")
+        record = "{" + ",".join(f"{json.dumps(k)}={json.dumps(v, ensure_ascii=False)}" for k,v in rule.items()) + "}"
+        # Bound the skill settings being overlaid, rather than unrelated persisted
+        # permission history in the same private Codex configuration file.
+        payload_bytes += len(record.encode("utf-8")) + 1
+        if payload_bytes > 1024 * 1024:
+            raise ValueError("员工私有配置中的技能设置过大，无法核实。")
+        records.append(record)
     return ["-c", "skills.config=[" + ",".join(records) + "]"]
 
 

@@ -196,7 +196,14 @@ class Worker:
             (parent,row['event'])).fetchone()
         # A bound owner talks to their existing lead, regardless of model or employee name.
         # Explicit gateway commands and answers to old numbered menus still use their original records.
-        if lead_conversation and not intent and not (pending and re.fullmatch(r'#\d+', text.strip())):
+        legacy_command = bool(intent and role in self.cfg['roles'])
+        if lead_conversation and legacy_command:
+            from app.services.assignment_context import _text_task_references
+            referenced, excluded = _text_task_references(text)
+            # Numbered work, including an explicitly excluded old card, belongs
+            # to the lead's owner-context resolver rather than a legacy title.
+            legacy_command = not (referenced or excluded)
+        if lead_conversation and not legacy_command and not (pending and re.fullmatch(r'#\d+', text.strip())):
             await self.route_direct(row, msg, text)
             return
         source = row['message']
@@ -447,11 +454,25 @@ class Worker:
                     if not job or job.owner_id != self.cfg.get("owner_id") or not await assignment_current(db,job,lock=True):
                         valid = False
                         break
+                body = json.loads(self.db.execute("select body from outbox where id=?",(outgoing,)).fetchone()[0])
+                owner_question = body.get("owner_question")
+                if valid and owner_question:
+                    from .lead_chat import owner_question_current
+                    valid = await owner_question_current(db, self.cfg.get("owner_id"), owner_question)
                 if valid:
                     self.flush(cleanup=False, assignment_id=outgoing)
                 else:
                     with self.db:
                         self.db.execute("update outbox set state='superseded' where id=? and state='pending'",(outgoing,))
+                        if owner_question:
+                            self.db.execute("update direct_team_reports set question=null where job=? and question=?",
+                                            (owner_question["root_id"],owner_question["key"]))
+                        # A reassignment can land after a mixed report was queued.
+                        # Rebuild that report on the next tick for its still-current
+                        # siblings; all-withdrawn roots are closed without sending.
+                        self.db.execute("""update direct_team_reports set finished=0 where exists
+                            (select 1 from direct_finals f where f.app=direct_team_reports.app
+                             and f.event=direct_team_reports.event and f.outgoing=?)""", (outgoing,))
                 await db.commit()
 
     def flush(self, *, cleanup=True, history_id=None, assignment_id=None, approvals_only=False):
@@ -470,6 +491,8 @@ class Worker:
                 if not self.db.execute("update outbox set state='verify' where id=? and state='pending'",(row['id'],)).rowcount:
                     continue
             try:
+                if not approvals.notice_still_needed(self, row):
+                    continue
                 remote = self.pub.deliver(row)
             except Exception as exc:
                 with self.db:
@@ -628,6 +651,10 @@ class Worker:
                 reason = type(exc).__name__
                 if isinstance(exc,httpx.HTTPStatusError):
                     reason += f' HTTP {exc.response.status_code}'
+                    if type(getattr(exc, 'feishu_code', None)) is int:
+                        reason += f' Feishu {exc.feishu_code}'
+                        if getattr(exc, 'feishu_scopes', ()):
+                            reason += ' scopes=' + ','.join(exc.feishu_scopes)
                 if latest['state'] in ('running','submitting','direct_submitting'):
                     # Neither phase may ever fall back to creating another dispatch.
                     with self.db:
@@ -646,6 +673,11 @@ class Worker:
                     continue
                 state = 'verify' if latest['state']=='verify' else 'held'
                 feedback=f'老板，我还没核实这一步的结果（{reason}）。您的原消息已保存。'
+                if getattr(exc, 'feishu_code', None) == 99991672:
+                    scopes = '、'.join(getattr(exc, 'feishu_scopes', ()))
+                    detail = f'需要在大嘴应用中开通以下任一项并发布生效：{scopes}。' if scopes else ''
+                    feedback = ('老板，飞书没有允许大嘴下载这条消息的附件，原因是应用缺少读取权限。'
+                                + detail + '原消息和附件引用已保存，员工尚未开始执行。')
                 if isinstance(exc,httpx.HTTPStatusError) and exc.request.url.path.endswith('/attachments'):
                     try:
                         code=exc.response.json().get('detail',{}).get('error_code')

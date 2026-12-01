@@ -203,12 +203,14 @@ async def test_standing_grant_roundtrip_and_revocation(tmp_path,monkeypatch,db_s
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["ask", "plan"])
-async def test_original_request_delivers_then_fresh_task_reuses_owner_grant(sessions,owner,cleanup_jobs,tmp_path,monkeypatch,mode):
+async def test_original_request_delivers_then_fresh_task_reuses_owner_grant(sessions,owner,cleanup_jobs,tmp_path_factory,monkeypatch,mode):
     from app.db.models import AgentJob
     from app.services import agent_store,employee_runtime,feature_tasks,role_workspace,thread_store
     from app.services.thread_runtime import ActiveRun,ThreadApprovalGate,ThreadRuntime
     from app.team import service
-    root = tmp_path / "work"
+    # A long Unix pytest test-name path looks like a token to card redaction.
+    # Keep the real workspace path public so this exercises grant delivery.
+    root = tmp_path_factory.mktemp("grant.") / "work"
     root.mkdir()
     async with sessions() as db:
         lead = await agent_store.create_agent(db, owner_id=owner, name="Boss", provider="codex", make_lead=True)
@@ -232,6 +234,8 @@ async def test_original_request_delivers_then_fresh_task_reuses_owner_grant(sess
                 status="running",brief=title,brief_hash=title,approval_mode=mode))
             await db.commit()
         _,args = request(root,monkeypatch,"Get-Location")
+        from app.feishu.approvals import describe
+        assert describe({"tool":"Bash", "input":args}, native=True)
         ctx = SimpleNamespace(feature_workspace=str(root),workspace=root,approval_mode=mode,aborted=False,
                               project_runtime=project)
         run = ActiveRun(thread.id,turn.id,turn.owner_token,ctx,approval_timeout=3)

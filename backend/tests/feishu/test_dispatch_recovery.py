@@ -67,6 +67,10 @@ def test_supervisor_followup_is_limited_to_the_current_question_or_approval():
 async def setup_case(sessions,owner,tmp_path,monkeypatch):
     from app.feishu.worker import Worker
     from app.desktop import profile
+    from app.services import employee_runtime
+    # These recovery fixtures use a synthetic provider and legacy feature
+    # threads. Native execution is covered by the installed-Codex scenarios.
+    monkeypatch.setattr(employee_runtime, "native_enabled", lambda *_: False)
     private=tmp_path/"private"
     workspace=tmp_path/"supervisor"
     private.mkdir()
@@ -194,6 +198,8 @@ async def test_operator_registers_once_binds_separate_system_turn_and_original_r
                 scope={"job":children[0],"turn":question_turn}
                 handled.append("owner")
             answer={"job_id":scope["job"],"question_turn_id":scope["turn"],"answer":"合成答案"}
+            if active.recovery_followup:
+                answer["progress_review"] = {"decision": "continue"}
             decision=await gate.open(request_id="answer",tool="mcp__team__answer_job_question",input=answer,
                                       summary="Synthetic clarification",kind="action")
             assert (await gate.decide(decision)).kind=="allow"
@@ -269,7 +275,14 @@ async def test_operator_registers_once_binds_separate_system_turn_and_original_r
             assert child.origin_kind=="person" and child.requester_turn_id==old_turn
             assert (await db.get(Turn,observed[0])).origin=="harness"
             fresh=await db.scalar(select(Approval).where(Approval.turn_id==observed[0]))
-            assert fresh and fresh.consumed_at and fresh.input==args
+            assert fresh and fresh.status == "allowed" and fresh.input == args
+            # Policy-authorized calls run without consuming a second approval.
+            assert fresh.consumed_at is None
+            decision = await db.scalar(select(Event.data).where(
+                Event.turn_id == observed[0], Event.type == "tool.decision"))
+            assert decision == {"tool": recovery.TOOL, "reason": "team_policy"}
+            assert len(list(await db.scalars(select(AgentJob.id).where(
+                AgentJob.parent_id == registered["root"], AgentJob.kind == "job")))) == 1
             from app.db.models import AgentJobEvent
             owner_request=await db.scalar(select(AgentJobEvent.detail).where(AgentJobEvent.job_id==child.id,
                                                                             AgentJobEvent.kind=="owner_request"))
@@ -310,7 +323,7 @@ async def test_operator_registers_once_binds_separate_system_turn_and_original_r
                     try:
                         await lead_chat.publish_reports(worker)
                         await lead_chat.publish_reports(worker)
-                        message=journal.execute("select body from outbox where id!='old-final'").fetchall()
+                        message=journal.execute("select body from outbox where id!='old-final' and coalesce(json_extract(body,'$.verbatim'),0)=0").fetchall()
                         assert len(message)==1 and "测试项用哪一列？" in json.loads(message[0][0])["text"]
                         assert json.loads(message[0][0])["reply_to"]=="test-message"
                     finally:
@@ -344,7 +357,9 @@ async def test_operator_registers_once_binds_separate_system_turn_and_original_r
                 worker.cfg=cfg
                 await lead_chat.publish_reports(worker)
                 await lead_chat.publish_reports(worker)
-                deliveries=journal.execute("select json_extract(body,'$.reply_to') from outbox where id!='old-final'").fetchall()
+                notices=journal.execute("select id from outbox where json_extract(body,'$.verbatim')=1").fetchall()
+                assert notices and len(notices)==len({row[0] for row in notices})
+                deliveries=journal.execute("select json_extract(body,'$.reply_to') from outbox where id!='old-final' and coalesce(json_extract(body,'$.verbatim'),0)=0").fetchall()
                 assert [r[0] for r in deliveries]==["test-message"]*(2 if clarify in ("owner","unavailable") else 1)
             finally:
                 worker.api.close()

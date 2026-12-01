@@ -82,7 +82,7 @@ async def project_context(db,owner,project,thread_id=None):
 async def assignment_status(worker, row, message):
     from app.db.session import AsyncSessionLocal
     from app.db.models import DirectTurnReceipt, FeatureMessage, WorkColumn
-    from app.services.assignment_context import _tasks_for_turn, steward_task_scope
+    from app.services.assignment_context import _tasks_for_turn, dispatch_receipt_reference, steward_task_scope
     from .direct_requests import source_reference
     owner = worker.cfg.get("owner_id")
     project = worker.cfg.get("project")
@@ -96,8 +96,14 @@ async def assignment_status(worker, row, message):
                     steward_task_scope(owner, project, worker.cfg.get('steward_thread')), Agent.owner_id==owner)
         if "reference_event_key" in reference:
             key = reference["reference_event_key"]
-            prior = await db.get(DirectTurnReceipt,(owner,key))
-            if prior and (turn := await db.get(Turn,prior.turn_id)):
+            try:
+                receipt = await dispatch_receipt_reference(db, owner, worker.cfg.get('steward_thread'), key, current_epoch=True)
+            except ValueError as error:
+                return str(error)
+            prior = await db.get(DirectTurnReceipt,(owner,key)) if not receipt else None
+            if receipt:
+                ids = [receipt[0].task_id]
+            elif prior and (turn := await db.get(Turn,prior.turn_id)):
                 ids = await _tasks_for_turn(db, owner, turn)
             else:
                 old = await db.get(FeatureMessage,(owner,key))
@@ -126,26 +132,101 @@ async def register_report(worker,row,turn):
     if not cfg.get('owner_id') or not actor:
         return False
     async with session.AsyncSessionLocal() as db:
+        await begin_write(db)
         root=await db.scalar(select(AgentJob).where(AgentJob.owner_id==cfg['owner_id'],AgentJob.kind=='root',
             AgentJob.requester_agent_id==actor,AgentJob.assignee_agent_id==actor,AgentJob.requester_thread_id==row['thread'],
             AgentJob.requester_turn_id==row['turn']))
         if not root:
             return False
-        names = list(await db.scalars(select(Agent.name).join(AgentJob,AgentJob.assignee_agent_id==Agent.id)
-            .where(AgentJob.parent_id==root.id, AgentJob.owner_id==cfg['owner_id'], Agent.owner_id==cfg['owner_id'],
-                   AgentJob.kind=='job').order_by(AgentJob.id)))
-        if not names:
+        from .dispatch_receipt import describe, enqueue_notices
+        instructions = await describe(db, cfg['owner_id'], root.id)
+        if not instructions:
             return False
+        await db.commit()
     key=row['app'],row['event']
     with worker.db:
-        registered=worker.db.execute('insert or ignore into direct_team_reports(app,event,job) values(?,?,?)',(*key,root.id))
-        if registered.rowcount and root.status not in ('completed','cancelled','failed'):
-            # An acknowledgement is a receipt, not a request for owner input.
-            assignees = '、'.join(dict.fromkeys(names))
-            enqueue(worker.db,None,'steward',{'text':f'老板，我已登记给 {assignees} 的派工。等收到结果，我在这条消息下向您汇报。',
-                                             'reply_to':row['message']})
+        worker.db.execute('insert or ignore into direct_team_reports(app,event,job) values(?,?,?)',(*key,root.id))
+        enqueue_notices(worker, row, instructions)
         worker.db.execute("update inbox set state='done' where app=? and event=?",key)
     return True
+
+
+async def pending_owner_question(db, root):
+    """A business question the steward handled but left for the owner to answer."""
+    from app.db.models import AgentJob, AgentJobEvent, AgentJobInbox
+    from app.services.feature_tasks import assignment_current
+    from app.team import fence
+    if (root.status != "waiting" or not root.assignee_turn_id
+            or root.current_turn_id not in (None, root.assignee_turn_id)):
+        return None
+    turn = await db.get(Turn, root.assignee_turn_id)
+    thread = await db.get(Thread, root.assignee_thread_id)
+    team = await team_for(db, root.owner_id)
+    if (not turn or turn.status != "succeeded" or not turn.finished_at or not turn.started_at
+            or turn.thread_id != root.assignee_thread_id or not thread or thread.owner_id != root.owner_id
+            or not team or team.lead_agent_id != root.assignee_agent_id or thread.agent_id != root.assignee_agent_id):
+        return None
+    if await db.scalar(select(Turn.id).where(Turn.thread_id == thread.id, Turn.status == "running").limit(1)):
+        return None
+    children = await db.scalars(select(AgentJob).where(AgentJob.owner_id == root.owner_id,
+        AgentJob.parent_id == root.id, AgentJob.root_id == root.id, AgentJob.kind == "job", AgentJob.reply == "resume",
+        AgentJob.requester_agent_id == root.assignee_agent_id, AgentJob.requester_thread_id == root.assignee_thread_id).order_by(AgentJob.id))
+    questions, use_lead_text = [], True
+    for child in children:
+        current = await assignment_current(db, child, lock=True)
+        if (child.status != "needs_input" or child.current_turn_id is not None or not child.question
+                or child.outcome == "awaiting_native_review" or not current):
+            previously_handled = await db.scalar(select(AgentJobInbox.id).where(AgentJobInbox.owner_id == root.owner_id,
+                AgentJobInbox.holder_id == root.id, AgentJobInbox.job_id == child.id, AgentJobInbox.kind == "needs_input",
+                AgentJobInbox.delivered_at <= turn.started_at).limit(1))
+            if previously_handled:
+                # A handled sibling was answered or withdrawn after the aggregate
+                # response. Its old question must not survive inside that prose.
+                use_lead_text = False
+            continue
+        employee = await db.get(Agent, child.assignee_agent_id)
+        question_turn = await db.get(Turn, child.assignee_turn_id) if child.assignee_turn_id else None
+        if (not employee or employee.owner_id != root.owner_id or employee.team_id != team.id or employee.archived_at
+                or not question_turn or question_turn.thread_id != child.assignee_thread_id
+                or question_turn.status != "succeeded" or not question_turn.finished_at
+                or question_turn.finished_at > turn.started_at):
+            # A newer question has not been handled by this turn; the old
+            # aggregate can still contain the employee's already-answered one.
+            use_lead_text = False
+            continue
+        # Native review/preflight questions have their own approval path. Only a
+        # genuine employee question event, consumed by this steward wake, qualifies.
+        asked = await db.scalar(select(AgentJobEvent.id).where(AgentJobEvent.job_id == child.id,
+            AgentJobEvent.kind == "question", AgentJobEvent.detail["turn_id"].as_integer() == question_turn.id).limit(1))
+        handled = await db.scalar(select(AgentJobInbox.id).where(AgentJobInbox.owner_id == root.owner_id,
+            AgentJobInbox.holder_id == root.id, AgentJobInbox.job_id == child.id, AgentJobInbox.kind == "needs_input",
+            AgentJobInbox.delivered_at >= question_turn.finished_at, AgentJobInbox.delivered_at <= turn.started_at).limit(1))
+        if asked and handled:
+            questions.append({"job_id":child.id, "question_turn_id":question_turn.id, "epoch":child.assignment_epoch,
+                              "question":child.question, "employee":fence.line(employee.name)})
+    if not questions:
+        return None
+    for question in questions:
+        question["key"] = signature("owner-question", question["job_id"], question["question_turn_id"],
+                                    question["epoch"], question["question"])
+    text = (turn.result or "").strip() if use_lead_text else ""
+    lines = [text] if text else []
+    lines.extend(f"{question['employee']}待确认：{fence.text(question['question'],2000)}"
+                 for question in questions if question["question"] not in text)
+    key = signature("pending-owner-question", [question["key"] for question in questions])
+    return {"text":"\n\n".join(lines), "root_id":root.id, "key":key,
+            "questions":questions}
+
+
+async def owner_question_current(db, owner, notice):
+    """Recheck queued questions with the same rules used to create their notice."""
+    from app.db.models import AgentJob
+    root = await db.get(AgentJob, notice.get("root_id"), with_for_update=True)
+    if not root or root.owner_id != owner or root.kind != "root":
+        return False
+    current = await pending_owner_question(db, root)
+    return bool(current and notice.get("questions") and
+                set(notice["questions"]).issubset(question["key"] for question in current["questions"]))
 
 
 async def publish_reports(worker):
@@ -164,6 +245,7 @@ async def publish_reports(worker):
     if not rows:
         return
     async with session.AsyncSessionLocal() as db:
+        await begin_write(db)
         jobs={j.id:j for j in await db.scalars(select(AgentJob).where(AgentJob.id.in_([r['job'] for r in rows]),
             AgentJob.kind=='root',AgentJob.owner_id==cfg['owner_id'],AgentJob.requester_agent_id==actor,
             AgentJob.assignee_agent_id==actor))}
@@ -176,11 +258,16 @@ async def publish_reports(worker):
                     confirmed[job.id]=report
         from collections import defaultdict
         dispatches = defaultdict(list)
-        children = await db.execute(select(AgentJob.parent_id, AgentJob.id).where(
-            AgentJob.owner_id==cfg['owner_id'], AgentJob.parent_id.in_(jobs), AgentJob.task_id.is_not(None),
-            AgentJob.kind=="job", AgentJob.mode=="work"))
-        for root_id, child_id in children:
-            dispatches[root_id].append(child_id)
+        superseded_dispatches = set()
+        from app.services.feature_tasks import assignment_current
+        children = await db.scalars(select(AgentJob).where(
+            AgentJob.owner_id==cfg['owner_id'], AgentJob.parent_id.in_(jobs),
+            AgentJob.kind=="job", AgentJob.mode.in_(("work", "consult"))))
+        for child in children:
+            if await assignment_current(db, child, lock=True):
+                dispatches[child.parent_id].append(child.id)
+            else:
+                superseded_dispatches.add(child.parent_id)
         pending_hires = {}
         proposals = await db.execute(select(AgentJob.parent_id, TeamSetupRequest.request_id, TeamSetupRequest.thread_id)
             .join(TeamSetupRequest, TeamSetupRequest.plan['_origin_job'].as_integer() == AgentJob.id)
@@ -193,6 +280,11 @@ async def publish_reports(worker):
                    TeamSetupRequest.plan['_owner_review'].as_boolean().is_(True)))
         for parent_id, request_id, thread_id in proposals:
             pending_hires.setdefault(parent_id, []).append((request_id, thread_id))
+        owner_questions = {job.id:await pending_owner_question(db, job) for job in jobs.values()
+                           if not dispatch_recovery.is_recovery(job)}
+        from .dispatch_receipt import describe, enqueue_notices
+        instructions = {job.id:await describe(db, cfg['owner_id'], job.id) for job in jobs.values()}
+        await db.commit()
     for row in rows:
         job=jobs.get(row['job'])
         with worker.db:
@@ -200,8 +292,12 @@ async def publish_reports(worker):
             if not job or job.outcome=='reassigned' or job.requester_thread_id!=row['thread'] or job.requester_turn_id!=row['turn']:
                 worker.db.execute('update direct_team_reports set finished=1 where job=?',(row['job'],))
                 continue
+            if job.id in superseded_dispatches and not dispatches[job.id]:
+                worker.db.execute('update direct_team_reports set finished=1 where job=?',(job.id,))
+                continue
             if dispatch_recovery.is_recovery(job) and dispatch_recovery.original_reply(worker.db,cfg,job)!=row["message"]:
                 continue
+            enqueue_notices(worker, row, instructions.get(job.id, []))
             for request_id, thread_id in pending_hires.get(job.id, []):
                 if thread_id != job.requester_thread_id:
                     continue
@@ -214,6 +310,30 @@ async def publish_reports(worker):
             if job.status=='needs_input' and job.question and signature(job.question)!=row['question']:
                 enqueue(worker.db,None,'steward',{'text':job.question,'reply_to':row['message']})
                 worker.db.execute('update direct_team_reports set question=? where job=?',(signature(job.question),job.id))
+            elif owner_questions.get(job.id):
+                question = owner_questions[job.id]
+                fresh = []
+                for item in question["questions"]:
+                    prior = worker.db.execute("""select o.state from owner_question_notices n
+                        left join outbox o on o.id=n.outgoing where n.root=? and n.question_key=?""",
+                        (job.id,item["key"])).fetchone()
+                    # Pending/unknown outcomes remain in flight. Only an explicitly
+                    # superseded notice can be rebuilt; sent questions stay delivered.
+                    if prior is None or prior["state"] == "superseded":
+                        fresh.append(item)
+                if fresh:
+                    from .routing import bind_outgoing
+                    from app.team import fence
+                    text = question["text"] if len(fresh) == len(question["questions"]) else "\n\n".join(
+                        f"{item['employee']}待确认：{fence.text(item['question'],2000)}" for item in fresh)
+                    keys = [item["key"] for item in fresh]
+                    outgoing = enqueue(worker.db, None, 'steward', {"text":text, "reply_to":row["message"],
+                        "owner_question":{"root_id":job.id, "key":question["key"], "questions":keys}})
+                    bind_outgoing(worker.db, outgoing, [item["job_id"] for item in fresh])
+                    worker.db.executemany("""insert into owner_question_notices(root,question_key,outgoing) values(?,?,?)
+                        on conflict(root,question_key) do update set outgoing=excluded.outgoing""",
+                        [(job.id,item["key"],outgoing) for item in fresh])
+                    worker.db.execute('update direct_team_reports set question=? where job=?',(question["key"],job.id))
             elif job.status in ('completed','failed','cancelled'):
                 from app.services.steward_reply import turn_status
                 checked=confirmed.get(job.id)

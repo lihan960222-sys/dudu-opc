@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 import time
 from pathlib import Path
 from urllib.parse import quote
@@ -93,7 +94,27 @@ class Publisher:
         try:
             with self.http.stream('GET', url, headers=self.headers(identity),
                     params={'type':'image' if part['kind']=='image' else 'file'}) as response:
-                response.raise_for_status()
+                try:
+                    response.raise_for_status()
+                except httpx.HTTPStatusError as exc:
+                    # HTTP 400 covers several unrelated platform failures. Keep
+                    # only its numeric code; the message can contain private data.
+                    try:
+                        response.read()
+                        payload = response.json()
+                        code = payload.get('code')
+                        if type(code) is int:
+                            exc.feishu_code = code
+                        if code == 99991672:
+                            violations = (payload.get('error') or {}).get('permission_violations') or []
+                            if isinstance(violations, list):
+                                exc.feishu_scopes = tuple(dict.fromkeys(item['subject'] for item in violations[:32]
+                                    if isinstance(item, dict) and item.get('type') == 'action_scope_required'
+                                    and isinstance(item.get('subject'), str)
+                                    and re.fullmatch(r'[a-z][a-z0-9_.-]*(?::[a-z0-9_.-]+){1,8}', item['subject'])))
+                    except (ValueError, AttributeError, httpx.HTTPError):
+                        pass
+                    raise
                 if 'application/json' in response.headers.get('content-type',''):
                     response.read()
                     checked(response)
@@ -220,7 +241,11 @@ class Publisher:
                 with self.db:
                     self.db.execute("insert or replace into steward_reply_files values(?,?)",
                                     (row["id"], reply["data"]["message_id"]))
-            data["content"] = json.dumps({"text":steward_reply.preview(body["text"], attached=bool(sent))}, ensure_ascii=False)
+            if body.get("verbatim"):
+                text = body["text"] if len(body["text"]) <= steward_reply.LIMIT else "老板，完整派工内容见附件。"
+            else:
+                text = steward_reply.preview(body["text"], attached=bool(sent))
+            data["content"] = json.dumps({"text":text}, ensure_ascii=False)
         response = self.http.post(url,params=params,json=data,headers=self.headers(role))
         if (kind == "interactive" and body.get("approval_display") and response.status_code in (200, 400)
                 and response.json().get("code") == 230099):

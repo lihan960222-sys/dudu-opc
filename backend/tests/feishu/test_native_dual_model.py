@@ -7,8 +7,10 @@ from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from pathlib import Path
 import shutil
 import sqlite3
+import subprocess
 import threading
 import time
+import traceback
 from uuid import uuid4
 
 import httpx
@@ -99,6 +101,56 @@ async def test_feishu_deepseek_lead_delegates_to_gpt_and_receives_report(tmp_pat
     exe=shutil.which('codex.exe')
     if not exe:
         pytest.skip('Codex unavailable')
+    # The adapter turns spawn exceptions into cli_unavailable. Preserve the
+    # original failure here without changing resolution, launch options or retries.
+    from app.services.stdio_rpc import StdioRpc
+    original_spawn=StdioRpc.spawn
+    process_starts=[]
+    diagnostics=tmp_path/'codex-process-starts.json'
+    def save_process_starts():
+        diagnostics.write_text(json.dumps(process_starts,ensure_ascii=False,indent=2),encoding='utf-8')
+    async def observed_spawn(cls,args,**kwargs):
+        executable=Path(args[0])
+        cwd=Path(kwargs['cwd'])
+        def utf16_length(value):
+            return len(value.encode('utf-16-le'))//2
+        env=kwargs.get('env')
+        if env is None:
+            from app.services.local_claude_runner import child_env
+            env=child_env()
+        arguments=[{'index':index,'chars':len(arg),'utf16_units':utf16_length(arg),
+                    **({'config_key':arg.split('=',1)[0]} if index>0 and args[index-1]=='-c' else {})}
+                   for index,arg in enumerate(args)]
+        environment=[{'name':name,'value_chars':len(value),'value_utf16_units':utf16_length(value)}
+                     for name,value in env.items()]
+        entry={'executable':str(executable),'executable_exists':executable.is_file(),
+               'cwd':str(cwd),'cwd_exists':cwd.is_dir(),
+               'executable_chars':len(str(executable)),'cwd_chars':len(str(cwd)),
+               'command_line_chars':len(subprocess.list2cmdline(args)),
+               'command_line_utf16_units':utf16_length(subprocess.list2cmdline(args)),
+               'arguments':arguments,
+               'environment_utf16_units':1+sum(utf16_length(name)+1+utf16_length(value)+1
+                                                for name,value in env.items()),
+               'environment_entries':len(env),
+               'longest_environment_entries':sorted(environment,key=lambda row:row['value_utf16_units'],reverse=True)[:5],
+               'employee_project':bool(kwargs.get('employee_project')),
+               'sandbox':bool(kwargs.get('sandbox')),'status':'starting'}
+        if len(process_starts)<16:
+            process_starts.append(entry)
+        save_process_starts()
+        try:
+            rpc=await original_spawn(args,**kwargs)
+        except BaseException as exc:
+            entry.update(status='failed',exception_type=type(exc).__name__,
+                         exception=str(exc)[:2000],errno=getattr(exc,'errno',None),
+                         winerror=getattr(exc,'winerror',None),
+                         traceback=''.join(traceback.format_exception(exc))[-6000:])
+            save_process_starts()
+            raise
+        entry.update(status='started',pid=rpc.proc.pid)
+        save_process_starts()
+        return rpc
+    monkeypatch.setattr(StdioRpc,'spawn',classmethod(observed_spawn))
     server=ThreadingHTTPServer(('127.0.0.1',0),ModelFixture)
     server.requests=[]
     server.delegated=False
@@ -143,6 +195,13 @@ async def test_feishu_deepseek_lead_delegates_to_gpt_and_receives_report(tmp_pat
             db.add(Turn(thread_id=anchor.id,prompt_text='PRIVATE_OLD_CHAT_MUST_NOT_CROSS',status='succeeded',seq=1))
             await db.commit()
         server.staff=staff.id
+        # Employees have their own login/profile. Seed only disposable fixture
+        # credentials there, rather than relying on the manager's CODEX_HOME.
+        from app.services.employee_runtime import profile_dir
+        employee_home = profile_dir(owner, staff.id, "openai")
+        employee_home.mkdir(parents=True, exist_ok=True)
+        (employee_home / "auth.json").write_text(json.dumps({"OPENAI_API_KEY":"sk-local-fixture"}))
+        (employee_home / "config.toml").write_text('openai_base_url="'+origin+'/gpt"\nanalytics.enabled=false\n','utf-8')
         cfg={'owner_id':owner,'project':'Lab','steward_thread':anchor.id,
              'steward':{'agent_id':lead.id,'open_id':'ou_owner','tenant_key':'tenant','app_id':'app'}}
         cfg['roles']={}
@@ -193,7 +252,9 @@ async def test_feishu_deepseek_lead_delegates_to_gpt_and_receives_report(tmp_pat
                     jobs=(await db.scalars(select(AgentJob).where(AgentJob.owner_id==owner))).all()
                     statuses=[(t.status,t.error_code,t.result) for t in rows]
                     if any(t.status=='failed' for t in rows) or any(j.status=='failed' for j in jobs):
-                        pytest.fail(str((statuses,[(j.status,j.outcome_detail) for j in jobs],[(p,r['model']) for p,r in server.requests])))
+                        pytest.fail(str({'turns':statuses,'jobs':[(j.status,j.outcome_detail) for j in jobs],
+                                         'model_requests':[(p,r['model']) for p,r in server.requests],
+                                         'process_starts':process_starts,'diagnostics':str(diagnostics)}))
                     initial=rows[0]
                     if initial.finished_at and 'finished_at' not in turn_view:
                         turn_view.update(status=initial.status,result=initial.result,finished_at=initial.finished_at.isoformat())
@@ -218,7 +279,10 @@ async def test_feishu_deepseek_lead_delegates_to_gpt_and_receives_report(tmp_pat
             child=await db.scalar(select(AgentJob).where(AgentJob.owner_id==owner,AgentJob.assignee_agent_id==staff.id))
             assert child.status=='completed' and child.task_id and 'EMPLOYEE_PROOF_7' in child.result
             specialist=await db.get(Thread,child.assignee_thread_id)
-            assert specialist.provider_state.get("service_history")
+            assert specialist.provider_state.get("employee_project")
+            assert specialist.provider_state.get("codex_thread_id")
+            assert specialist.provider_state.get("last_backend_turn_id")
+            assert list((employee_home/"sessions").rglob("rollout-*.jsonl"))
             assert not list((home/"sessions").rglob("rollout-*.jsonl"))
             for index in home.glob("state_*.sqlite"):
                 with sqlite3.connect(index.as_uri() + "?mode=ro", uri=True) as desktop:

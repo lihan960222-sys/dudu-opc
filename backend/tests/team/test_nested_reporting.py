@@ -25,6 +25,9 @@ def isolated_snapshots(monkeypatch):
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows scoped Codex")
 async def test_hire_dispatch_read_and_report(crt, sessions, owner, codex, tmp_path, monkeypatch, isolated_snapshots):
+    from app.services import employee_runtime
+    # The scripted plan explicitly uses the legacy feature_files MCP server.
+    monkeypatch.setattr(employee_runtime, "native_enabled", lambda *_: False)
     monkeypatch.setattr(settings, "TEAM_ENABLED", True)
     monkeypatch.setattr(settings, "TEAM_LEAD_AUTO", True)
     monkeypatch.setattr(settings, "STEWARD_STRICT_OWNER", owner)
@@ -74,6 +77,10 @@ async def test_hire_dispatch_read_and_report(crt, sessions, owner, codex, tmp_pa
 
     await wait_until(result_ready, timeout=45)
     async with sessions() as db:
+        from app.db.transactions import begin_write
+        # This block later changes the supervisor; reserve the SQLite write
+        # transaction before reading while scheduler receipts can still commit.
+        await begin_write(db)
         reader = await db.scalar(select(Agent).where(Agent.owner_id == owner, Agent.name == "Project reader"))
         assert reader.manager_agent_id == manager.id and not reader.delegation_enabled
         root, parent, child = (await db.scalars(select(AgentJob).where(AgentJob.owner_id == owner).order_by(AgentJob.id))).all()

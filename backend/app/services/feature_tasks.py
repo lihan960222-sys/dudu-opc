@@ -1,7 +1,7 @@
 """Atomic intake for scoped planner cards. Callers commit with their delivery receipt."""
 import unicodedata
 
-from sqlalchemy import or_, select, update
+from sqlalchemy import Text, and_, case, cast, false, func, literal, or_, select, update
 from app.db.models import Agent, AgentJob, Thread, Turn, WorkColumn, WorkItem
 from app.db.models.feature import FeatureMessage, FeatureScope, FeatureSession
 from app.db.transactions import begin_write
@@ -49,6 +49,35 @@ async def turn_assignment_current(db, thread_id, turn_id=None, *, lock=False):
     return await session_is_current(db, item, binding)
 
 
+def private_feishu_material():
+    """A workspace tool grant alone carries no private resource into a handoff."""
+    from app.db.models import AgentJobEvent
+    from app.team.feishu_assignment import DELIVERY_STAGES
+
+    detail = AgentJobEvent.detail
+    # Recognize the backend's ordinary capability record exactly. Historical or
+    # unrecognized forms stay private without interpreting arbitrary values.
+    workspace = detail["action"].as_string() == "workspace"
+    # PostgreSQL's json_each only accepts objects. A named key can only match
+    # on an object, so other JSON shapes supply SQL NULL to the function.
+    keys = func.json_each(case((workspace, detail))).table_valued("key")
+    extra = select(1).select_from(keys).where(keys.c.key.not_in((
+        "app", "event", "employee", "owner_turn_id", "original", "action", "contact", "document_urls",
+    ))).correlate(AgentJobEvent).exists()
+    def raw_field(key):
+        # Both supported engines' -> returns serialized JSON: 2 and "2",
+        # null and a missing key, and [] and "[]" remain distinct.
+        return cast(detail.op("->")(literal(key, Text)), Text)
+
+    inventory = and_(workspace, raw_field("contact") == "null",
+        raw_field("document_urls").regexp_match(r"^\[\s*\]$"), ~extra,
+        *(raw_field(key).like('"%"') for key in ("app", "event", "original")),
+        *(raw_field(key).regexp_match("^[1-9][0-9]*$") for key in ("employee", "owner_turn_id")))
+    return or_(and_(AgentJobEvent.kind == "feishu_assignment", ~func.coalesce(inventory, false())),
+               AgentJobEvent.kind.in_((*DELIVERY_STAGES, "feishu_read_verified", "feishu_delivery_expected",
+                                      "feishu_handoff_reconciled")))
+
+
 async def private_handoff(db, task_id):
     scope = await db.get(FeatureScope, task_id)
     if not scope or scope.assignment_epoch == 1:
@@ -56,7 +85,7 @@ async def private_handoff(db, task_id):
     from app.db.models import AgentJobEvent
     return bool(await db.scalar(select(AgentJobEvent.id).join(AgentJob, AgentJob.id == AgentJobEvent.job_id)
         .where(AgentJob.task_id == task_id, AgentJob.assignment_epoch < scope.assignment_epoch,
-               AgentJobEvent.kind == "feishu_assignment").limit(1)))
+               private_feishu_material()).limit(1)))
 
 
 async def predecessor_running(db, task_id, epoch):

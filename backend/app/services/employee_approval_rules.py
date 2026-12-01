@@ -86,7 +86,7 @@ _DATA_FORMATS = {".txt", ".csv", ".json", ".pdf", ".png", ".jpg", ".jpeg"}
 
 def _approval_profile(project):
     if not getattr(project, "local_workstation", False):
-        return project.permission_name
+        return getattr(project, "approval_permission_name", project.permission_name)
     # The sandbox gives each assignment its own scratch directory. Apply the
     # same policy builder to a reserved, unassignable task/epoch when comparing
     # grants. An actual allow still revalidates the live project's full profile.

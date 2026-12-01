@@ -10,6 +10,9 @@ from types import SimpleNamespace
 
 import pytest
 
+if sys.platform == "win32":
+    pytest.skip("requires the Linux Unix-domain egress transport", allow_module_level=True)
+
 from app.core import turn_egress as gate
 from app.core import turn_sandbox as box
 from app.core.config import settings

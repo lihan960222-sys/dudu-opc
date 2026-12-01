@@ -83,6 +83,12 @@ async def db_session() -> AsyncGenerator[AsyncSession, None]:
 
 
 @pytest.fixture(autouse=True)
+def feishu_config_path(monkeypatch, tmp_path):
+    """Optional dispatch discovery must never read this machine's real account."""
+    monkeypatch.setenv("FEISHU_CONFIG", str(tmp_path / "unconfigured-feishu.json"))
+
+
+@pytest.fixture(autouse=True)
 def boat_settings(monkeypatch):
     """Boat is optional, so backend/.env may leave these empty (or hold a real
     key). Tests must not depend on that: they run against fake Boat servers and

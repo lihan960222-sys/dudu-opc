@@ -14,7 +14,8 @@ from tests.services.thread_harness import sessions, owner, cleanup, wait_until  
 from tests.team.test_collaboration import Engine
 
 
-async def test_reassign_fences_late_receipt(sessions, owner, tmp_path):
+@pytest.mark.parametrize("file_source", ["fileChange", "host_readback"])
+async def test_reassign_fences_late_receipt(sessions, owner, tmp_path, file_source):
     from app.db.models import Approval, FeatureScope, WorkItem
     from app.services import feature_tasks
     # This case creates durable feature records that outlive the chat teardown
@@ -41,8 +42,14 @@ async def test_reassign_fences_late_receipt(sessions, owner, tmp_path):
         output = tmp_path/"first"/"result.md"
         output.write_bytes(b"original")
         digest = hashlib.sha256(b"original").hexdigest()
-        await thread_store._add_event(db,first.id,"tool.completed",{"file_receipts":[{"operation":"fileChange",
-            "scope":"role","root":str(tmp_path/"first"),"path":"result.md","sha256":digest}]},turn.id)
+        receipt = {"operation":file_source, "scope":"role","root":str(tmp_path/"first"),
+                   "path":"result.md","sha256":digest}
+        if file_source == "fileChange":
+            await thread_store._add_event(db,first.id,"tool.completed",{"file_receipts":[receipt]},turn.id)
+        else:
+            from app.db.models import AgentJobEvent
+            db.add(AgentJobEvent(job_id=job_id,kind="completion_evidence",
+                                detail={"state":"files_verified","turn_id":turn.id,"evidence":[receipt]}))
         await db.commit()
         ask = await thread_store.create_approval(db, thread_id=first.id, turn_id=turn.id,
             request_id="write", tool="feature_files.write_text", input={"path":"result","text":"old"})
@@ -299,8 +306,9 @@ async def test_lead_clarifies_question_in_place(team, sessions):
         elif (questions := json.loads(ctx.prompt.split('\n')[-1])['questions']):
             question = questions[0]
             args = {'job_id':receipts[0], 'question_turn_id':question['question_turn_id'], 'answer':'staging'}
-            with pytest.raises(service.TeamError, match="progress_review"):
+            with pytest.raises(service.TeamError) as missing_review:
                 await rt.team_jobs.answer_question(run, args)
+            assert missing_review.value.code == "progress_review_required"
             assert "partial work" in question["worker_report"]
             args["progress_review"] = {"decision":"continue", "previous_turn_id":question["question_turn_id"],
                 "evidence":"which environment?", "different_action":"Use the staging environment named by the owner.",
@@ -698,6 +706,6 @@ async def test_steward_receives_verified_document_or_actual_scope_error(team,ses
     elif case=="engine_failed_after_write":
         assert entry["status"]=="failed" and entry["outcome"]=="provider_error"
     elif case=="blocked_after_write":
-        assert entry["status"]=="failed" and "尚未核对来源" in entry["detail"]
+        assert entry["status"]=="failed" and "尚未核对来源" in (entry["detail"] or "") + entry["result"]
     else:
         assert root.status=="failed" and "docx:document:readonly" in report and "missing_delivery" in report

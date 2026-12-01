@@ -151,7 +151,9 @@ async def test_assignment_receipt_cannot_forward_invented_approval(tmp_path, ses
         for _ in range(2):
             assert await register_report(worker, row, {'result':'你得去他的会话批准，否则会超时。'})
         bodies = [json.loads(r[0]) for r in channel.execute('select body from outbox')]
-        assert bodies == [{'text':'老板，我已登记给 Jensen 的派工。等收到结果，我在这条消息下向您汇报。','reply_to':'om_test'}]
+        assert len(bodies) == 1 and bodies[0]['reply_to'] == 'om_test'
+        assert 'Jensen' in bodies[0]['text'] and '列出两个目录名' in bodies[0]['text']
+        assert '批准' not in bodies[0]['text'] and '超时' not in bodies[0]['text']
 
 
 @pytest.mark.parametrize("state",["confirmed","superseded","still_running"])
@@ -195,7 +197,8 @@ async def test_ordinary_document_report_rechecks_receipt_before_sending_once_to_
             channel.execute("insert into direct_team_reports(app,event,job) values('app','e',?)",(root.id,))
             if state=="still_running":
                 await publish_reports(worker)
-                assert not channel.execute("select 1 from outbox").fetchone()
+                notices=[json.loads(row[0]) for row in channel.execute("select body from outbox")]
+                assert len(notices)==1 and notices[0].get("verbatim") is True
                 async with sessions() as db:
                     current=await db.get(AgentJob,job.id)
                     current.status="completed"
@@ -203,6 +206,9 @@ async def test_ordinary_document_report_rechecks_receipt_before_sending_once_to_
             await publish_reports(worker)
             await publish_reports(worker)
             bodies=[json.loads(row[0]) for row in channel.execute("select body from outbox")]
+            notices=[body for body in bodies if body.get("verbatim")]
+            assert len(notices)==1 and "Deliver" in notices[0]["text"]
+            bodies=[body for body in bodies if not body.get("verbatim")]
             assert len(bodies)==1 and bodies[0]["reply_to"]=="original-owner-message"
             assert "unverified-success" not in bodies[0]["text"]
             assert (url in bodies[0]["text"]) is (state!="superseded")
@@ -244,7 +250,8 @@ async def test_escalated_hire_notifies_original_steward_message_once(tmp_path, s
         channel.execute("insert into direct_team_reports(app,event,job) values('app','e',?)", (root.id,))
         worker = SimpleNamespace(cfg={'owner_id': owner, 'steward': {'agent_id': lead.id, 'app_id': 'app'}}, db=channel)
         await publish_reports(worker)
-        assert not channel.execute('select 1 from outbox').fetchall()
+        notices=[json.loads(row[0]) for row in channel.execute('select body from outbox')]
+        assert len(notices)==1 and notices[0].get('verbatim') is True
         async with sessions() as db:
             stored = await db.get(TeamSetupRequest, hire.id)
             stored.plan = {**plan, '_owner_review': True}
@@ -252,6 +259,7 @@ async def test_escalated_hire_notifies_original_steward_message_once(tmp_path, s
         await publish_reports(worker)
         await publish_reports(worker)
         bodies = [json.loads(row[0]) for row in channel.execute('select body from outbox')]
+        bodies = [body for body in bodies if not body.get('verbatim')]
         assert len(bodies) == 1 and bodies[0]['reply_to'] == 'om_original'
         assert 'https://home.example.ts.net/chat?thread=7' in bodies[0]['text']
         assert 'wrong.example' not in bodies[0]['text']

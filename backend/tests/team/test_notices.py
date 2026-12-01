@@ -219,7 +219,7 @@ async def test_a_job_assignee_failure_is_a_stalled_result_not_an_incident(squad,
     engine.handlers[thread.id] = handler
     original = engine.run_turn
     async def run_turn(ctx, sink, gate):
-        if 'STALL' in ctx.prompt:
+        if ctx.thread_id != thread.id and 'STALL' in ctx.prompt:
             return TurnOutcome('failed', error='nothing happened', error_code='engine_stalled')
         return await original(ctx, sink, gate)
     engine.run_turn = run_turn

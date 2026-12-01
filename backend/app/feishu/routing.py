@@ -30,6 +30,10 @@ def journal(path):
         primary key(app,event));
     create table if not exists direct_hiring_notices(
         app text,event text,request text,primary key(app,event,request));
+    create table if not exists dispatch_receipt_notices(
+        app text,event text,version integer,outgoing text,primary key(app,event,version));
+    create table if not exists owner_question_notices(
+        root integer,question_key text,outgoing text not null,primary key(root,question_key));
     create table if not exists owner_readwrite_requests(
         app text,event text,message text,owner text,tenant text,primary key(app,event));
     create table if not exists direct_finals(
@@ -75,18 +79,35 @@ def journal(path):
 
 def parts(kind, content):
     if kind == 'post':
+        files = list(content.get('files') or [])
         if 'content' not in content:
-            content = content.get('zh_cn') or next(iter(content.values()), {})
+            content = content.get('zh_cn') or next((value for key,value in content.items()
+                if key not in ('files','content_v2') and isinstance(value,dict)), {})
+            files.extend(content.get('files') or [])
         result = parts('text', {'text':content['title']}) if content.get('title') else []
         for row in content.get('content', []):
             for node in row:
                 result.extend(parts({'img':'image'}.get(node['tag'], node['tag']), node))
-        return result
+        for file in files:
+            result.extend(parts('file', file))
+        unique, seen = [], {}
+        for part in result:
+            if 'key' in part:
+                identity = part['kind'], part['key']
+                if identity in seen:
+                    if seen[identity]['name'] == part['kind']:
+                        seen[identity]['name'] = part['name']
+                    continue
+                seen[identity] = part
+            unique.append(part)
+        return unique
     if kind == 'a' and content.get('href'):
         label, url = content.get('text'), content['href']
         return [{'kind':'text','text':f'{label} ({url})' if label and label != url else url}]
     if kind in ('text','a','at'):
         return [{'kind':'text','text':content.get('text') or content.get('user_name','')}]
+    if kind == 'file' and content.get('is_folder'):
+        kind = 'folder'
     if kind in ('image','audio','file','media'):
         key = content.get('image_key') if kind == 'image' else content.get('file_key')
         if key:

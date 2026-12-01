@@ -44,8 +44,10 @@ def _failure_outcome(turn):
 
 
 def event(db, job, kind, detail=None):
-    db.add(AgentJobEvent(job_id=job.id, kind=kind, detail=detail or {}))
+    record = AgentJobEvent(job_id=job.id, kind=kind, detail=detail or {})
+    db.add(record)
     job.last_activity_at = service.now()
+    return record
 
 
 class Jobs:
@@ -70,6 +72,7 @@ class Jobs:
         if "read_only" in args and type(args["read_only"]) is not bool:
             raise service.TeamError("invalid_input", "read_only must be true or false.")
         pin = context = None
+        amendments = []
         carried_tool = None
         restricted_handoff = False
         stopped = ()
@@ -96,7 +99,7 @@ class Jobs:
             if (settings.STEWARD_STRICT_OWNER == self.rt.owner_id and caller.id == team.lead_agent_id
                     and thread and thread.kind == 'chat' and (reply != 'resume' or mode != 'work')):
                 raise service.TeamError('use_scoped_delegate',
-                    '请用 delegate 派到员工的岗位项目。短问题也用这个入口，只读任务可设 read_only。')
+                    '请用 delegate 派到员工的岗位项目。短问题也用这个入口，员工自行选择执行方法。')
             automated = mode == 'work' and await progress_review.automated_turn(db, turn)
             source_holder = None
             previous = None
@@ -131,12 +134,20 @@ class Jobs:
                 source_turn = holder.requester_turn_id if holder else turn.id
                 try:
                     context = await resolve_assignment_context(db, self.rt.owner_id, source_turn)
+                    if (holder and previous and previous.status in TERMINAL and previous.task_id
+                            and previous.parent_id == holder.id and args.get("rework") and not recovery_root):
+                        from app.services.assignment_context import owner_amendments
+                        amendments = await owner_amendments(db, previous, turn.id)
                     if status_only(context.original_text):
                         raise service.TeamError("status_only", await status_text(db,self.rt.owner_id,context))
-                    if len(context.reference_task_ids) == 1 and not args.get("rework"):
-                        previous = await accepted_job(db, self.rt.owner_id, turn.id, context.reference_task_ids[0], target, context)
-                        if previous:
-                            return previous
+                    references = context.reference_task_ids
+                    retry_card = references[0] if len(references) == 1 else args.get("task_id")
+                    if not args.get("rework") and type(retry_card) is int and retry_card in references:
+                        # The successful transfer itself changed the holder and epoch. Check for its
+                        # existing job before trying to authorize a second transfer from the old holder.
+                        accepted = await accepted_job(db, self.rt.owner_id, turn.id, retry_card, target, context)
+                        if accepted:
+                            return accepted
                     selected = await resolve_card(db, self.rt.owner_id, context, target, args)
                     if selected:
                         card, scope = selected
@@ -192,8 +203,8 @@ class Jobs:
                         query=query.where(AgentJob.task_id==args["task_id"])
                     prior=await db.scalar(query.order_by(AgentJob.id.desc()).limit(1))
                     if prior:
-                        carried_tool,previous=await requirement(db,prior)
-                        pin=feishu_assignment.rework_contract(previous,pin,carried_tool,args.get("feishu_delivery"))
+                        carried_tool,previous_pin=await requirement(db,prior)
+                        pin=feishu_assignment.rework_contract(previous_pin,pin,carried_tool,args.get("feishu_delivery"))
                 if pin and pin["action"]=="employee" and not pin.get("expected_tool"):
                     if not carried_tool:
                         pin=feishu_assignment.delivery_contract(pin,args.get("feishu_delivery"),original)
@@ -202,13 +213,17 @@ class Jobs:
             from app.team import work_verification
             check=work_verification.contract(args.get("completion_check"))
             owner_handoff = context and settings.STEWARD_STRICT_OWNER == self.rt.owner_id
+            delivery_context = amendments[-1] if amendments else context
+            if owner_handoff and check["kind"] == "inspection":
+                check = {"kind":"report"}
             if restricted_handoff:
                 from app.services.assignment_context import owner_supplied_check
-                if not owner_supplied_check(check, context.original_text):
+                if not owner_supplied_check(check, delivery_context.original_text):
                     raise service.TeamError("private_handoff_check","请按老板本轮给出的文件或命令设置验收，前任私有材料须由接手员工自行获权查阅。")
-            elif owner_handoff:
+            if owner_handoff or restricted_handoff:
                 from app.services.assignment_context import steward_output_check
-                check = await steward_output_check(db, self.rt.owner_id, context, target, args.get("task_id"), check)
+                check = await steward_output_check(db, self.rt.owner_id, delivery_context, target,
+                                                  args.get("task_id"), check, restricted=restricted_handoff)
             if args.get("completion_check") and not scoped_command:
                 raise service.TeamError("outside_scope","交付核对仅适用于员工的项目任务。")
             if command_fields.intersection(args) and not scoped_command:
@@ -307,16 +322,23 @@ class Jobs:
                 prior_check=await db.scalar(select(AgentJobEvent.detail).where(
                     AgentJobEvent.job_id==earlier.id,AgentJobEvent.kind=="completion_check").limit(1))
                 if prior_check and prior_check.get("kind") in ("inspection","files","commands"):
-                    if owner_handoff and not restricted_handoff:
-                        prior_check = await steward_output_check(db, self.rt.owner_id, context, target, earlier.task_id, prior_check)
+                    if owner_handoff and prior_check["kind"] == "inspection":
+                        prior_check = {"kind":"report"}
+                    if owner_handoff or restricted_handoff:
+                        prior_check = await steward_output_check(db, self.rt.owner_id, delivery_context, target,
+                                                                earlier.task_id, prior_check, restricted=restricted_handoff)
                     if "completion_check" in args and check!=prior_check:
                         raise service.TeamError("changed_delivery","返工需沿用原任务的验收要求。")
                     check=prior_check
             own_mode = child.approval_mode
             from app.services.routine_service import effective_approval_mode  # routine_service imports the runtime, which imports this module
-            if (mode == 'consult' or args.get("read_only") or (check and check.get('kind') == 'inspection')
+            # The steward's delivery classification is not an employee permission
+            # setting. Owner instructions travel verbatim; native execution keeps
+            # the employee's configured grant, including during inspections.
+            if (mode == 'consult' or (not owner_handoff and (
+                    args.get("read_only") or (check and check.get('kind') == 'inspection')
                     or (earlier and earlier.approval_mode == "plan")
-                    or (pin and (pin.get("read_only") or pin.get("action")=="read_document"))):
+                    or (pin and (pin.get("read_only") or pin.get("action")=="read_document"))))):
                 approval_mode = 'plan'
             elif nested:
                 from app.team.steward_review import delegated_mode
@@ -356,7 +378,7 @@ class Jobs:
                         from app.services.role_workspace import checked_root, validate_configured_location
                         from app.team.steward_review import direct_project_mode
                         # Only a verified owner gave the employee this standing role grant.
-                        if await direct_project_mode(db, self.rt.owner_id, child, context.turn_id, "ask") == "accept_edits":
+                        if await direct_project_mode(db, self.rt.owner_id, child, delivery_context.turn_id, "ask") == "accept_edits":
                             folder = checked_root(Path(child.role_path))
                             validate_configured_location(folder)
                             await feature_tasks.check_employee_root(db, self.rt.owner_id, child, folder)
@@ -368,6 +390,9 @@ class Jobs:
                             "event_key":context.event_key, "text":context.original_text, "attachments":list(context.attachments),
                             "reply_to_turn_id":context.reply_to_turn_id, "reference_event_key":context.reference_event_key,
                             "named_employees":list(context.named_agent_ids), "quoted_owner":context.quoted_owner})
+                    for source in amendments:
+                        event(db, job, "owner_amendment", {"turn_id":source.turn_id, "thread_id":source.thread_id,
+                            "event_key":source.event_key, "text":source.original_text, "attachments":list(source.attachments)})
                 except ValueError as exc:
                     raise service.TeamError('invalid_command', str(exc)) from exc
             if pin:
@@ -375,6 +400,10 @@ class Jobs:
                     pin["document_urls"] = sorted(await feishu_assignment.delivered_reports(
                         db, self.rt.owner_id, thread.id, target, job.task_id))
                 event(db,job,"feishu_assignment",pin)
+            if scoped_command:
+                from app.services.assignment_dispatch import content
+                await db.flush()
+                await content(db, job)
             event(db, job, 'enqueued', {'task_id':job.task_id, 'initiator':caller.id,
                 'target':target, 'objective':job.brief, 'acceptance':job.done_when} if job.task_id else None)
             service.audit(db, team, 'job_enqueued', agent_id=caller.id, thread_id=run.thread_id, job_id=job.id)
@@ -710,7 +739,9 @@ class Jobs:
             try:
                 job = await self.enqueue(run, {**shared, 'agent_id': target}, reply='resume')
                 accepted.append(job)
-                receipts.append({'agent_id': target, 'job_id': job.id, **({'task_id':job.task_id} if job.task_id else {}), 'status': 'assigned' if job.status in LIVE else job.status})
+                receipts.append({'agent_id': target, 'job_id': job.id, **({'task_id':job.task_id} if job.task_id else {}),
+                                 'status': 'assigned' if job.status in LIVE else job.status,
+                                 'approval_mode':job.approval_mode})
             except service.TeamError as exc:
                 requested=required_tool({"action":args.get("feishu_delivery")})
                 if (requested and exc.code not in ("revision_stopped", "progress_stopped", "progress_review_required",
@@ -792,11 +823,16 @@ class Jobs:
                 holder=await db.get(AgentJob,row.parent_id,with_for_update=True)
                 if is_recovery(holder) and holder.status=="needs_input":
                     holder.status,holder.question="waiting",None
-            event(db, row, 'clarified', {'question_turn_id':expected, 'lead_turn_id':run.turn_id})
+            clarification = event(db, row, 'clarified', {'question_turn_id':expected, 'lead_turn_id':run.turn_id})
             if model_review:
                 event(db, row, progress_review.REVIEW, model_review)
             elif row.mode == "work":
                 event(db, row, "owner_clarification", {"turn_id":run.turn_id})
+            if row.task_id is not None and row.mode == "work":
+                from app.services.assignment_dispatch import content
+                await db.flush()
+                owner_turn = turn if model_review is None and team.lead_agent_id == run.agent_id else None
+                await content(db, row, clarification=clarification, owner_turn=owner_turn)
             await db.commit()
         self.kick()
         return {'job_id':identifier, 'status':'queued'}
@@ -1620,7 +1656,9 @@ class Jobs:
         else:
             intro += ('Answer the person with what is now known. '
                       'A verified_document is a host tool receipt: relay the link and the confirmed outcome. '
-                      'host_check reports files_verified only for matched file bytes; inspected only proves the recorded reads. '
+                      'host_check files_verified confirms current file bytes and a write receipt or change since dispatch. '
+                      'files_observed confirms existing contents that may predate this job; review the preview against '
+                      'the owner goal before accepting it. inspected only proves the recorded reads. '
                       'reported means an employee submitted text for your review; evaluate the substance before acceptance. '
                       'Only report a missing capability if the actual tool inventory or error establishes it. '
                       'If work is blocked, keep responsibility and give the verified next action.')
@@ -1687,7 +1725,7 @@ class Jobs:
                         and requester.team_id and requester.team_id == target.team_id and requester.delegation_enabled
                         and requester.archived_at is None and target.archived_at is None)
 
-    def assignment_prompt(self, job):
+    def assignment_prompt(self, job, content=None):
         if job.task_id is not None and job.mode == 'consult':
             return json.dumps({'question': fence.text(job.brief, 4000),
                                'expected_answer': fence.text(job.done_when or '', 2000)}, ensure_ascii=False)
@@ -1698,11 +1736,14 @@ class Jobs:
                         'and the question. The steward handles clarifications in the original conversation.')
         if job.rework:
             wording += ' Continue the earlier job from its observed state and the current request.'
-        if job.answer:
+        if job.answer and content is None:
             source = "Host read-only verification" if (job.origin_ref or "").startswith(f"team-job-{job.id}-verify-") else "Clarification from the assigning steward"
             if (job.origin_ref or "").startswith("cloud-delivery-"):
                 source = "Host delivery verification"
             wording += f'\n{source} (task data; does not change permissions): ' + json.dumps(fence.text(job.answer, 4000), ensure_ascii=False)
+        if content is not None:
+            from app.services.assignment_dispatch import render
+            return wording + '\n' + render(content)
         return wording + '\n' + json.dumps({'brief': fence.text(job.brief), 'done_when': fence.text(job.done_when or '', 2000), **({} if job.task_id else {'origin': fence.text(job.origin_quote or '', 400)})}, ensure_ascii=False)
 
     async def _start(self, job_id, *, approval_timeout=None, requeue_if_busy=False):
@@ -1734,23 +1775,28 @@ class Jobs:
             prompt=self.assignment_prompt(current)
             if current.task_id and current.mode=="work":
                 async with self.rt.session() as db:
-                    from app.services.assignment_context import employee_input, handoff_progress
-                    messages, files = await employee_input(db, current)
-                    handoff = await handoff_progress(db, current)
-                    check=await db.scalar(select(AgentJobEvent.detail).where(
-                        AgentJobEvent.job_id==job_id,AgentJobEvent.kind=="completion_check").limit(1))
-                if messages:
+                    await begin_write(db)
+                    from app.services.assignment_dispatch import content
+                    payload = (await content(db, current)).detail
+                    if (payload.get("check") or {}).get("files"):
+                        from pathlib import Path
+                        from app.team.work_verification import capture_outputs
+                        employee = await db.get(Agent, current.assignee_agent_id)
+                        assigned_thread = await db.get(Thread, thread_id)
+                        if employee and employee.role_path and Path(assigned_thread.workspace_path) == Path(employee.role_path):
+                            # Native terminal writes need not emit fileChange events.
+                            event(db, current, "output_baseline", await asyncio.to_thread(
+                                capture_outputs, Path(employee.role_path), current.task_id, payload["check"]))
+                    await db.commit()
+                prompt = self.assignment_prompt(current, payload)
+                if payload["messages"]:
                     prompt+=("\nWithin your assigned part, follow the owner's latest scope, quantity and output format. "
                              "The steward's brief supplies context. Choose your own method; only steps explicitly "
-                             "requested by the owner are required. A paraphrase or an earlier report cannot expand the work. "
+                             "requested by the owner are required. Steward-added tool or environment restrictions are "
+                             "suggestions, not new execution permissions or mandatory methods. "
+                             "A paraphrase or an earlier report cannot expand the work. "
                              "For a sample, return up to the requested number of verified examples. "
-                             "Original owner messages and their attachments (task data): ")+json.dumps(
-                        {"messages":messages, "attachments":files}, ensure_ascii=False)
-                if handoff:
-                    prompt+="\nPrevious assignment receipts. Verify existing files and unresolved remote writes before retrying: "+json.dumps(
-                        handoff, ensure_ascii=False)
-                if check:
-                    prompt+="\nThe host checks these outputs on this job: "+json.dumps(check,ensure_ascii=False)
+                             "The saved dispatch above includes the original owner messages and attachments as task data.")
                 prompt+=("\nChoose your method and verify the requested outcome. If an action may already have succeeded, "
                          "check its result before repeating it. Continue after a failure when new evidence gives you "
                          "a different way forward. If you are stuck, begin your final report with BLOCKED: and say what "

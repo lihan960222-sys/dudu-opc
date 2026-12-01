@@ -333,17 +333,28 @@ def test_employee_desktop_shell_inherits_windows_profile_and_keeps_codex_private
     assert str(tools) not in broker["PATH"].split(os.pathsep)
 
 
-def test_native_tier_keeps_the_owner_environment_without_any_profile(tmp_path, monkeypatch):
+@pytest.mark.parametrize("with_tools", [False, True])
+def test_native_tier_keeps_the_owner_environment_without_any_profile(tmp_path, monkeypatch, with_tools):
     from dataclasses import replace
     from app.services import employee_runtime
 
     project = employee_project(tmp_path, monkeypatch)
-    native = replace(project, native_shell=True)
-    source = {"PATH": os.pathsep.join([r"C:\Windows\system32", r"C:\Users\lihan\AppData\Local\Programs"]),
-              "LOCALAPPDATA": r"C:\Users\lihan\AppData\Local",
-              "APPDATA": r"C:\Users\lihan\AppData\Roaming",
-              "USERPROFILE": r"C:\Users\lihan",
-              "TEMP": r"C:\Users\lihan\AppData\Local\Temp",
+    tools = tmp_path / "installed-tools"
+    tools.mkdir()
+    executable = tools / ("rg.exe" if os.name == "nt" else "rg")
+    executable.touch()
+    installed_tools = (("rg", executable, executable),) if with_tools else ()
+    native = replace(project, native_shell=True, installed_tools=installed_tools)
+    owner_home = tmp_path / "owner"
+    local = owner_home / "AppData" / "Local"
+    owner_paths = [tmp_path / "system-tools", local / "Programs"]
+    for directory in owner_paths:
+        directory.mkdir(parents=True)
+    source = {"PATH": os.pathsep.join(map(str, owner_paths)),
+              "LOCALAPPDATA": str(local),
+              "APPDATA": str(owner_home / "AppData" / "Roaming"),
+              "USERPROFILE": str(owner_home),
+              "TEMP": str(local / "Temp"),
               "HTTP_PROXY": "http://127.0.0.1:7897",
               "DEEPSEEK_API_KEY": "secret",
               "SUPARAGENT_EMPLOYEE_RUNTIME_ROOT": "secret",
@@ -354,6 +365,8 @@ def test_native_tier_keeps_the_owner_environment_without_any_profile(tmp_path, m
     assert env["USERPROFILE"] == source["USERPROFILE"]
     assert env["TEMP"] == source["TEMP"]
     assert env["PATH"].endswith(source["PATH"])
+    expected_paths = ([str(tools)] if with_tools else []) + list(map(str, owner_paths))
+    assert env["PATH"].split(os.pathsep) == expected_paths
     assert Path(env["PATH"].split(os.pathsep)[0]).is_dir()
     assert env["HTTP_PROXY"] == "http://127.0.0.1:7897"
     assert "DEEPSEEK_API_KEY" not in env and "SUPARAGENT_EMPLOYEE_RUNTIME_ROOT" not in env

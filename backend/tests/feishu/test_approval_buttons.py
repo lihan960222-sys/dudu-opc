@@ -63,7 +63,9 @@ def test_new_card_default_work_order_and_late_review(tmp_path):
     approvals.initialize(db)
     args = {"thread":2, "turn":3, "event":"team:42", "assignment_epoch":1, "agent_id":5}
     item = {"id":"new", "tool":"Bash", "can_remember":True, "can_scope_task":True,
-            "input":{"command":"Get-Location", "cwd":str(tmp_path)}}
+            # This is a Windows request, not the host's pytest scratch path.
+            "input":{"command":"Get-Location", "cwd":"C:/work"}}
+    assert approvals.describe(item, native=True)
     approvals.queue_notice(db, args, 10, item, "员工 · 工单 #10")
     db.execute("update outbox set state='sent',remote='sent'")
     requests, replies = [], []
@@ -142,7 +144,8 @@ def test_native_card_shows_task_employee_and_script_before_exact_details(tmp_pat
     cfg = {"steward":{"app_id":"app","open_id":"owner"}}
     argv = [r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", "-NoProfile", "-Command",
             "rg --version\nGet-Location"]
-    args = {"command":shlex.join(argv), "argv":argv, "cwd":str(tmp_path), "reason":"check version"}
+    args = {"command":shlex.join(argv), "argv":argv, "cwd":"C:/work", "reason":"check version"}
+    assert approvals.describe({"tool":"Bash", "input":args}, native=True)
     db = journal(tmp_path/"channel")
     approvals.initialize(db)
     approvals.queue_notice(db, {"thread":2,"turn":3,"event":"team:118","assignment_epoch":4,"agent_id":5}, 33,

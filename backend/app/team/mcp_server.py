@@ -28,7 +28,7 @@ PROGRESS_REVIEW = schema({
     'evidence': {**string(1000), 'description':'Quote the relevant observation from the last worker report or host check.'},
     'different_action': {**string(1000), 'description':'Explain how this next action differs from the recorded attempts.'},
     'expected_result': {**string(1000), 'description':'What observable result would advance the original request?'},
-}, ('previous_turn_id', 'decision', 'evidence', 'different_action', 'expected_result'))
+}, ('decision',))
 QUESTION_REVIEW = {'oneOf': [PROGRESS_REVIEW, schema({
     'previous_turn_id': {'type':'integer'}, 'decision':{'const':'stop'},
 }, ('previous_turn_id', 'decision'))]}
@@ -206,11 +206,15 @@ class Server:
             self.tools = [deepcopy(t) if t["name"] == "delegate" else t for t in self.tools if t["name"] != "ask_agent"]
             delegate = next(t for t in self.tools if t["name"] == "delegate")
             delegate["inputSchema"]["properties"]["mode"]["enum"] = ["work"]
+            delegate["inputSchema"]["properties"].pop("read_only", None)
+            delegate["inputSchema"]["properties"]["completion_check"]["properties"]["kind"]["enum"] = ["report", "files", "commands"]
             delegate["description"] = (
                 "Assign one to four employees a scoped work item, including for short lookups. "
                 "Pass on the owner's objective and constraints in clear prose; the employee chooses how to do it. "
                 "Use done_when for the requested outcome. Preserve the original document and source across follow-ups. "
-                "Only specify exact command or file checks when the owner supplied them. Set read_only for inspections. "
+                "Only specify exact command or file checks when the owner supplied them. "
+                "You cannot change the employee's tools, environment or execution permissions. "
+                "Label your added context and suggestions as steward additions; they do not replace the owner's instructions. "
                 "The receipt confirms assignment. End the turn to receive the employees' reports."
             )
 

@@ -7,10 +7,11 @@ from app.feishu.publisher import Publisher
 from app.feishu.routing import enqueue, journal
 
 
-def test_long_reply_uploads_complete_markdown_once_and_resumes_summary(tmp_path, monkeypatch):
+@pytest.mark.parametrize("verbatim", [False, True])
+def test_long_reply_uploads_complete_markdown_once_and_resumes_summary(tmp_path, monkeypatch, verbatim):
     db = journal(tmp_path / "channel.sqlite3")
     body = "已处理，详细结果如下。\n" + "证据与来源。\n" * 180
-    row_id = enqueue(db, None, "steward", {"text":body, "reply_to":"om_owner"})
+    row_id = enqueue(db, None, "steward", {"text":body, "reply_to":"om_owner", "verbatim":verbatim})
     row = db.execute("select * from outbox where id=?", (row_id,)).fetchone()
     pub = Publisher({"steward":{}}, db, tmp_path)
     pub.http.close()
@@ -34,7 +35,7 @@ def test_long_reply_uploads_complete_markdown_once_and_resumes_summary(tmp_path,
         assert pub.deliver(row) == "om_text"
     assert [s["msg_type"] for s in sends] == ["file","text","text"]
     assert sends[1]["uuid"] == sends[2]["uuid"] == row_id
-    assert json.loads(sends[-1]["content"])["text"] == "已处理，详细结果如下。\n详见完整回复。"
+    assert json.loads(sends[-1]["content"])["text"] == ("老板，完整派工内容见附件。" if verbatim else "已处理，详细结果如下。\n详见完整回复。")
     assert len(files) == 1 and not files[0].exists()
     db.close()
 

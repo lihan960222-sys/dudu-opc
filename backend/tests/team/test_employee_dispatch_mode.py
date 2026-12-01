@@ -36,8 +36,9 @@ async def test_owner_project_uses_employee_grant_without_inheriting_lead_default
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("read_only,expected",[(False,"accept_edits"),(True,"plan")])
-async def test_scoped_job_persists_employee_mode_and_task_read_only(sessions, owner, tmp_path, monkeypatch,read_only,expected):
+@pytest.mark.parametrize("read_only,check", [(False, "report"), (True, "report"), (False, "inspection")])
+async def test_steward_cannot_downgrade_employee_mode_with_dispatch_metadata(
+        sessions, owner, tmp_path, monkeypatch, read_only, check):
     from types import SimpleNamespace
     from app.services.codex_adapter import CodexAdapter
     from app.services.thread_hub import ThreadHub
@@ -56,9 +57,17 @@ async def test_scoped_job_persists_employee_mode_and_task_read_only(sessions, ow
     rt=SimpleNamespace(session=sessions,owner_id=owner,adapters={"codex":CodexAdapter()},hub=ThreadHub())
     run=SimpleNamespace(thread_id=chat.id,turn_id=turn.id,agent_id=lead.id,owner_token=turn.owner_token,
         ctx=SimpleNamespace(approval_mode="ask",team=SimpleNamespace(team_id=lead.team_id,origin="person")))
-    args={"agent_id":staff.id,"brief":"Inspect fixture","done_when":"Report result","project":"Fixture","read_only":read_only}
-    job=await Jobs(rt).enqueue(run,args,reply="resume")
-    assert job.task_id and job.approval_mode==expected
+    args={"agent_id":staff.id,"brief":"Inspect fixture","done_when":"Report result","project":"Fixture",
+          "read_only":read_only,"completion_check":{"kind":check}}
+    jobs = Jobs(rt)
+    monkeypatch.setattr(jobs, "kick", lambda:None)
+    receipt = await jobs.delegate(run, {**{key:value for key,value in args.items() if key!="agent_id"},
+                                       "agent_ids":[staff.id]})
+    from app.db.models import AgentJob
+    async with sessions() as db:
+        job = await db.get(AgentJob, receipt["receipts"][0]["job_id"])
+        assert job.task_id and job.approval_mode == "accept_edits"
+        assert receipt["receipts"][0]["approval_mode"] == job.approval_mode
 
 
 @pytest.mark.asyncio

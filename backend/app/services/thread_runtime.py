@@ -973,11 +973,14 @@ class ThreadRuntime:
         submitted_attachments = [a.public() for a, _ in attached]
         if internal and feature_event_key and thread.kind == "feature":
             from app.db.models import AgentJob, FeatureMessage
-            from app.services.assignment_context import employee_input
+            from app.services.assignment_dispatch import content
             async with self.session() as db:
+                from app.db.transactions import begin_write
+                await begin_write(db)
                 receipt = await db.get(FeatureMessage, (self.owner_id,feature_event_key))
                 job = await db.get(AgentJob, receipt.result["job_id"])
-                _, forwarded = await employee_input(db, job)
+                forwarded = (await content(db, job)).detail["attachments"]
+                await db.commit()
             for ref in forwarded:
                 attached.extend(attachments.resolve_for_turn(ref["thread_id"], [ref["id"]]))
         # Skills the person chose for this message; SkillError (422) when one
